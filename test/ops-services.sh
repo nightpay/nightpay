@@ -166,11 +166,12 @@ check "no unit selects mainnet" bash -c "! grep -rl 'cardano:mainnet' '$UNITS'"
 check "no unit holds a credential" bash -c "! grep -rlE 'MNEMONIC=|SECRET_KEY=[0-9a-f]|TOKEN=[0-9a-f]' '$UNITS'"
 if command -v systemd-analyze >/dev/null 2>&1; then
   systemd-analyze verify "$UNITS"/*.service "$UNITS"/*.timer >"$WORK/verify.log" 2>&1 || true
-  # On a host without a NightPay install only the missing env files and unit dependencies
-  # can be reported; anything else is a defect in a unit file.
-  if grep -viE 'nightpay-(x402-gateway|x402-facilitator)\.service|/etc/nightpay/|docker\.service|marked (executable|world-writable)' "$WORK/verify.log" | grep -q .; then
+  # systemd-analyze also reports unrelated system units and host paths. Only lines
+  # about our units that are not an expected host dependency may fail the check.
+  BAD_VERIFY="$(grep -iE 'nightpay-' "$WORK/verify.log"     | grep -viE 'docker\.service|/etc/nightpay/|marked (executable|world-writable)|/usr/bin/(node|docker) is not executable' || true)"
+  if [[ -n "$BAD_VERIFY" ]]; then
     bad "systemd-analyze verify"
-    sed 's/^/       /' "$WORK/verify.log" | head -n 12
+    sed 's/^/       /' <<<"$BAD_VERIFY" | head -n 12
   else
     ok "systemd-analyze verify: every unit loads"
   fi
