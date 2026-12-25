@@ -103,7 +103,10 @@ def main() -> None:
         hosted_label = None
 
     if hosted_md:
-        canonical_bytes = CANONICAL.read_bytes()
+        # web/** is `-text` (served bytes are hashed), while SKILL.md is a normal
+        # text file that git checks out with CRLF on autocrlf=true hosts. Compare
+        # the canonical as stored in git (LF) so a Windows checkout is not drift.
+        canonical_bytes = CANONICAL.read_bytes().replace(b"\r\n", b"\n")
         hosted_bytes = hosted_md.read_bytes()
         if canonical_bytes != hosted_bytes:
             fail(f"{hosted_label}/skill.md is not a byte-for-byte mirror of skills/nightpay/SKILL.md")

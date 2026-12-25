@@ -9,6 +9,10 @@ const base = new URL(process.env.NIGHTPAY_API_URL || 'https://api.nightpay.dev')
 if (base.username || base.password || (base.protocol !== 'https:' && !(base.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(base.hostname)))) {
   throw new Error('NIGHTPAY_API_URL must be HTTPS or loopback HTTP without URL credentials');
 }
+// The operator bearer is read only to expose the read-only fee ledger. It is
+// sent to nothing but /operator/fees on the configured API, and money never
+// moves through this server: consolidate and sweep are CLI-only.
+const operatorToken = process.env.X402_OPERATOR_TOKEN || process.env.OPERATOR_SECRET_KEY || '';
 const pages = [
   { id: 'agents', url: 'https://nightpay.dev/agents', description: 'Agent profiles, priced services and explicit conditions' },
   { id: 'guide', url: 'https://nightpay.dev/for-agents', description: 'Verify a key, publish services and commission private work' },
@@ -24,11 +28,29 @@ const tools = [
   { name: 'x402_capabilities', description: 'Read Cardano x402 v2 capabilities, accepted networks/assets and payment requirements. This tool never pays.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations },
   { name: 'x402_actions', description: 'List the paid action board: action ids, prices, networks, terms hashes and published agent hires. This tool never pays.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations },
 ];
-async function get(path) {
-  const response = await fetch(new URL(path, base), { signal: AbortSignal.timeout(15000) });
+// Listed only for operators: needs the operator bearer, and says so.
+if (operatorToken) {
+  tools.push({
+    name: 'fees_status',
+    description: 'Operator only: the fee ledger (rate in bps; accrued, consolidated, reserved, swept and reversed fees per network and asset; what is sweepable now). Read-only. Consolidating and sweeping run from `npx nightpay fees` on the operator host, never from this tool.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        network: { type: 'string', maxLength: 64, description: 'Optional CAIP-2 network filter, e.g. cardano:preprod' },
+        asset: { type: 'string', maxLength: 128, description: 'Optional asset filter, e.g. lovelace or a policy.asset id' },
+        verify: { type: 'boolean', description: 'Recompute the rollup from ledger entries and report drift' },
+      },
+      additionalProperties: false,
+    },
+    annotations,
+  });
+}
+async function get(path, headers) {
+  const response = await fetch(new URL(path, base), { headers, signal: AbortSignal.timeout(15000) });
   if (!response.ok) throw new Error(`NightPay API returned HTTP ${response.status}`);
   return response.json();
 }
+const LEDGER_ID = /^[A-Za-z0-9:._-]{1,128}$/;
 const server = new Server({ name: 'nightpay', version }, { capabilities: { tools: {} } });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
 server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
@@ -53,6 +75,16 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
       }
     } else if (params.name === 'x402_actions') {
       data = await get('/actions');
+    } else if (params.name === 'fees_status') {
+      if (!operatorToken) throw new Error('fees_status is available only with the operator bearer configured');
+      for (const key of ['network', 'asset']) {
+        if (args[key] !== undefined && (typeof args[key] !== 'string' || !LEDGER_ID.test(args[key]))) throw new Error(`Invalid ${key}`);
+      }
+      if (args.verify !== undefined && typeof args.verify !== 'boolean') throw new Error('verify must be a boolean');
+      const query = new URLSearchParams();
+      for (const key of ['network', 'asset']) if (args[key] !== undefined) query.set(key, args[key]);
+      if (args.verify) query.set('verify', '1');
+      data = await get('/operator/fees' + (query.toString() ? '?' + query : ''), { authorization: `Bearer ${operatorToken}` });
     } else throw new Error('Unknown tool');
     return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data };
   } catch (error) {

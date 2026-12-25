@@ -41,6 +41,26 @@
 #   X402_SETTLE_ON_SUCCESS       — 1/true (default with facilitator) to call /settle after verify
 #   X402_BYPASS_OPERATOR         — 1/true lets operator bearer bypass x402 checks (default: 1)
 #
+# Scale + fee ledger (see docs/FEE_LEDGER.md and docs/OPERATIONS.md):
+#   OPERATOR_FEE_BPS          — operator cut in basis points (default: 200 = 2%; hard cap 500)
+#   MIP_RATE_LIMIT_RPM        — requests/minute per client identity or client IP (default: 0 = off)
+#   MIP_RATE_LIMIT_BURST      — bucket burst size for the limiter (default: 200)
+#   MIP_MAX_IN_FLIGHT         — concurrent requests served per worker before 503 + Retry-After (default: 256)
+#   MIP_MAX_CONNECTIONS       — simultaneous keep-alive connections before 503 (default: 4096)
+#   MIP_DB_BUSY_TIMEOUT_MS    — SQLite busy timeout before "database is busy" 503 (default: 5000)
+#   MIP_KEEPALIVE_SECONDS     — idle keep-alive connection timeout (default: 5)
+#   MIP_MAINTENANCE_INTERVAL_SECONDS — housekeeping cadence (default: 60)
+#   MIP_WORKERS               — worker processes sharing the port (default: min(16, cores) on
+#                               POSIX where fork exists, else 1); 1 disables the pool
+#   MIP_WAL_MAX_MB            — write-ahead log size that triggers a checkpoint (default: 64)
+#   MIP_WAL_CHECKPOINT_SECONDS — longest a non-empty write-ahead log waits for a checkpoint (default: 300)
+#   MIP_WAL_CHECKPOINT_WAIT_MS — how long a checkpoint waits for readers before trying again later (default: 500)
+#   MIP_WRITE_QUEUE           — 1 (default) FIFO write queue + kernel flock gate per database; 0 = plain SQLite busy handler
+#   FEE_SWEEP_STALE_HOURS     — release a prepared fee sweep left unpaid for this many hours (default: 24; 0 disables)
+#   MIP_X402_FEE_BPS_API      — ledger bps for x402 default transfers on paid routes (default: 10000)
+#   MIP_X402_FEE_BPS_ACTION   — ledger bps for paid board actions without a seller share (default: 10000)
+#   MIP_X402_FEE_BPS_ESCROW   — ledger bps for Masumi/x402 escrow job value (default: 200)
+#
 # Register with Masumi after starting:
 #   curl -X POST http://127.0.0.1:3001/api/v1/registry \
 #     -H "token: $MASUMI_API_KEY" \
@@ -98,8 +118,13 @@ echo -e "${DIM}  optimistic window: ${OPTIMISTIC_WINDOW_HOURS}h  |  multisig thr
 echo -e "${DIM}  mip003 mode: ${MIP003_MODE}${RESET}" >&2
 echo -e "${DIM}  ontology dir: ${ONTOLOGY_DIR}${RESET}" >&2
 
-JOB_TOKEN_SECRET="$JOB_TOKEN_SECRET" OPERATOR_SECRET_KEY="$OPERATOR_SECRET_KEY" "$PYTHON_BIN" - "$PORT" "$DB_PATH" _ _ "$OPTIMISTIC_WINDOW_HOURS" "$MULTISIG_THRESHOLD_SPECKS" "$OPERATOR_FEE_BPS" "$IDEMPOTENCY_TTL_SECONDS" "$MIP003_MODE" "$ONTOLOGY_DIR" <<'PYCODE'
-import http.server, json, uuid, sys, sqlite3, threading, hmac, hashlib, re, os, glob, copy, secrets, math, base64, traceback, subprocess, shlex
+# -u keeps request logs line-timed under systemd/journald (stdout is otherwise
+# block-buffered when detached from a terminal).
+# exec makes the server this process: a signal to the wrapper (service manager,
+# test harness, Ctrl-C) reaches the server and its worker pool directly.
+exec env JOB_TOKEN_SECRET="$JOB_TOKEN_SECRET" OPERATOR_SECRET_KEY="$OPERATOR_SECRET_KEY" "$PYTHON_BIN" -u - "$PORT" "$DB_PATH" _ _ "$OPTIMISTIC_WINDOW_HOURS" "$MULTISIG_THRESHOLD_SPECKS" "$OPERATOR_FEE_BPS" "$IDEMPOTENCY_TTL_SECONDS" "$MIP003_MODE" "$ONTOLOGY_DIR" <<'PYCODE'
+import http.server, json, uuid, sys, sqlite3, threading, hmac, hashlib, re, os, glob, copy, secrets, math, base64, traceback, subprocess, shlex, signal, ctypes, time
+from collections import deque
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse, parse_qs, unquote
 from urllib import request as urlrequest, error as urlerror
@@ -300,6 +325,70 @@ MAX_REASON_CHARS = 4096
 MAX_SPECKS = 10**15
 READ_BODY_ERROR = object()
 MIP003_STATUSES = ('awaiting_payment', 'awaiting_input', 'running', 'completed', 'failed')
+
+# ─── Scale + fee-ledger configuration ────────────────────────────────────────
+# The operator fee is the same number everywhere it is charged (MIP ledger,
+# gateway.sh, receipt.compact). receipt.compact caps it at 500 bps, so the
+# server refuses anything above that instead of silently drifting.
+OPERATOR_FEE_BPS = _coerce_int_env('OPERATOR_FEE_BPS', 200)
+if OPERATOR_FEE_BPS < 0 or OPERATOR_FEE_BPS > 500:
+    raise SystemExit(f'[nightpay] OPERATOR_FEE_BPS must be between 0 and 500 (got {OPERATOR_FEE_BPS})')
+os.environ['OPERATOR_FEE_BPS'] = str(OPERATOR_FEE_BPS)
+
+def _bps_env(name, default, low=0, high=10000):
+    value = _coerce_int_env(name, default)
+    if value < low or value > high:
+        raise SystemExit(f'[nightpay] {name} must be between {low} and {high} (got {value})')
+    return value
+
+# bps kept by the operator per x402 rail. API fees and first-party actions are
+# the operator's own service, so the operator keeps all of them; a board action
+# that declares a seller share and escrowed job value pay the marketplace rate.
+X402_FEE_BPS_API = _bps_env('MIP_X402_FEE_BPS_API', 10000)
+X402_FEE_BPS_ACTION = _bps_env('MIP_X402_FEE_BPS_ACTION', 10000)
+X402_FEE_BPS_ESCROW = _bps_env('MIP_X402_FEE_BPS_ESCROW', OPERATOR_FEE_BPS)
+FEE_ASSET_NIGHT = 'night'
+
+MIP_RATE_LIMIT_RPM = _coerce_int_env('MIP_RATE_LIMIT_RPM', 0)
+if MIP_RATE_LIMIT_RPM < 0:
+    MIP_RATE_LIMIT_RPM = 0
+MIP_RATE_LIMIT_BURST = _coerce_int_env('MIP_RATE_LIMIT_BURST', 200)
+if MIP_RATE_LIMIT_BURST < 1:
+    MIP_RATE_LIMIT_BURST = 1
+MIP_MAX_IN_FLIGHT = _coerce_int_env('MIP_MAX_IN_FLIGHT', 256)
+if MIP_MAX_IN_FLIGHT < 8:
+    MIP_MAX_IN_FLIGHT = 8
+MIP_MAX_CONNECTIONS = _coerce_int_env('MIP_MAX_CONNECTIONS', 4096)
+if MIP_MAX_CONNECTIONS < MIP_MAX_IN_FLIGHT:
+    MIP_MAX_CONNECTIONS = MIP_MAX_IN_FLIGHT
+MIP_DB_BUSY_TIMEOUT_MS = _coerce_int_env('MIP_DB_BUSY_TIMEOUT_MS', 5000)
+if MIP_DB_BUSY_TIMEOUT_MS < 100:
+    MIP_DB_BUSY_TIMEOUT_MS = 100
+MIP_KEEPALIVE_SECONDS = _coerce_float_env('MIP_KEEPALIVE_SECONDS', 5.0)
+if MIP_KEEPALIVE_SECONDS < 1.0:
+    MIP_KEEPALIVE_SECONDS = 1.0
+if MIP_KEEPALIVE_SECONDS > 300.0:
+    MIP_KEEPALIVE_SECONDS = 300.0
+MIP_MAINTENANCE_INTERVAL_SECONDS = _coerce_int_env('MIP_MAINTENANCE_INTERVAL_SECONDS', 60)
+if MIP_MAINTENANCE_INTERVAL_SECONDS < 5:
+    MIP_MAINTENANCE_INTERVAL_SECONDS = 5
+# Python threads share one GIL, so a single process uses one core at most, and
+# a thread that holds the SQLite write lock can wait a long time for its next
+# GIL slice while CPU-bound readers run: under a mixed read/write load that
+# turned into seconds-long lock holds and "database is busy" answers. With more
+# than one worker (POSIX only), forked processes serve the same listening
+# socket, each with its own GIL and connections. SQLite WAL admits one writer
+# at a time across them (busy_timeout queues the rest) and any number of
+# readers. Admission control and rate limits apply per worker.
+MIP_WORKERS = max(1, _coerce_int_env('MIP_WORKERS', min(16, os.cpu_count() or 1) if hasattr(os, 'fork') else 1))
+# The write-ahead log is truncated by the maintenance loop once it grows past
+# this many megabytes (and at least this often when it is non-empty). Request
+# connections never checkpoint on their own: under sustained writes every
+# committing connection would re-scan a growing WAL, and the WAL would never be
+# restarted, so it grew without bound (10 GB in six minutes at full load).
+MIP_WAL_MAX_MB = max(1, _coerce_int_env('MIP_WAL_MAX_MB', 64))
+MIP_WAL_MAX_BYTES = MIP_WAL_MAX_MB * 1024 * 1024
+MIP_WAL_CHECKPOINT_SECONDS = max(1, _coerce_int_env('MIP_WAL_CHECKPOINT_SECONDS', 300))
 
 ID_RE = re.compile(r'^[A-Za-z0-9._:@-]{2,128}$')
 JOBS_FTS_AVAILABLE = False
@@ -1428,6 +1517,77 @@ def latest_agent_identities_map(db, agent_ids):
         out[key] = row
     return out
 
+LIKE_ESCAPE = " LIKE ? ESCAPE '\\'"
+
+def _like_pattern(text):
+    escaped = str(text).replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+    return f'%{escaped}%'
+
+def capability_filter_sql(db, capability):
+    """The capability filter as SQL: a predicate over `a` with its parameters,
+    and a count of the matching agents that does not touch the agents table.
+    The filter matches a substring of one capability token, in any letter
+    case, with LIKE metacharacters read literally."""
+    pattern = _like_pattern(capability)
+    if AGENT_CAPABILITIES_INDEXED:
+        terms = capability_terms(db, capability)
+        if terms is not None and not terms:
+            return '0', (), 'SELECT 0', ()
+        if terms is not None:
+            marks = ','.join('?' * len(terms))
+            token_sql, token_values = f'cap IN ({marks})', tuple(terms)
+        else:
+            token_sql, token_values = f'cap {LIKE_ESCAPE}', (pattern,)
+        return (f'a.agent_id IN (SELECT agent_id FROM agent_capabilities WHERE {token_sql})', token_values,
+                f'SELECT COUNT(DISTINCT agent_id) FROM agent_capabilities WHERE {token_sql}', token_values)
+    return (f'LOWER(COALESCE(a.capabilities, "")){LIKE_ESCAPE}', (pattern,),
+            None, ())
+
+
+def capability_terms(db, capability):
+    """Distinct capability tokens a filter matches, or None when the term
+    table is unavailable."""
+    if not AGENT_CAPABILITY_TERMS:
+        return None
+    return [row[0] for row in db.execute(
+        f'SELECT cap FROM agent_capability_terms WHERE cap {LIKE_ESCAPE}', (_like_pattern(capability),))]
+
+
+def agent_catalog_filter(db=None, capability='', query='', showcase_only=False):
+    """SQL predicates for GET /agents. Each one is answered from an index or a
+    maintained table: no filter parses the roster of a 100k-agent catalog."""
+    where, values = [], []
+    if capability:
+        predicate, predicate_values = capability_filter_sql(db if db is not None else get_db(), capability)[:2]
+        where.append(predicate)
+        values.extend(predicate_values)
+    if query:
+        # Word-prefix search through the full-text index. Parsing every profile
+        # for each search saturated the CPU and held snapshots that kept the
+        # WAL from being checkpointed.
+        fts_query = build_jobs_fts_query(query) if AGENTS_FTS_AVAILABLE else None
+        if fts_query:
+            where.append('a.agent_id IN (SELECT agent_id FROM agents_fts WHERE agents_fts MATCH ?)')
+            values.append(fts_query)
+        else:
+            columns = ('a.name', 'a.description', 'a.capabilities', 'a.metadata')
+            where.append('(' + ' OR '.join(f'LOWER(COALESCE({column}, "")){LIKE_ESCAPE}' for column in columns) + ')')
+            values.extend([_like_pattern(query)] * len(columns))
+    if showcase_only:
+        if AGENTS_LISTED_COLUMN:
+            where.append('a.listed = 1')
+        else:
+            shown = "(a.showcase IS NOT NULL AND a.showcase NOT IN ('', '[]', 'null'))"
+            if SQLITE_JSON1:
+                offers = ("COALESCE(json_array_length(json_extract("
+                          "CASE WHEN json_valid(a.metadata) THEN a.metadata ELSE '{}' END, "
+                          "'$.service_offers')), 0) > 0")
+            else:
+                # json.dumps writes an empty list with no inner space.
+                offers = "(a.metadata LIKE '%\"service_offers\": [%' AND a.metadata NOT LIKE '%\"service_offers\": []%')"
+            where.append(f'({shown} OR {offers})')
+    return where, values
+
 def _jobs_query_fingerprint(status_filter, status_filter_internal, approved_before, search_term, visibility_filter):
     payload = {
         'v': 1,
@@ -1487,6 +1647,29 @@ def append_jobs_like_search(where_clauses, query_params, search_term):
         '(LOWER(COALESCE(j.input_data, "")) LIKE ? ESCAPE "\\" OR LOWER(j.job_id) LIKE ? ESCAPE "\\")'
     )
     query_params.extend([like, like])
+
+def store_agent_credibility(db, agent_id, credibility):
+    """Persists one agent's credibility: the ranking score, the full assessment
+    and when it was computed. Profile views read the stored assessment instead
+    of running five aggregates per listed agent."""
+    score = float((credibility or {}).get('score') or 0.0)
+    db.execute(
+        'UPDATE agents SET credibility_score = ?, credibility_json = ?, credibility_at = ? WHERE agent_id = ?',
+        (score, json.dumps(credibility), datetime.now(timezone.utc).isoformat(), agent_id),
+    )
+    return score
+
+
+def agent_credibility_for_view(db, agent, capabilities):
+    """The credibility a profile view returns: the stored assessment when the
+    agent has one, else a fresh computation (rows that predate storage)."""
+    stored = safe_json_loads((agent or {}).get('credibility_json') if isinstance(agent, dict) else None, None)
+    if isinstance(stored, dict) and 'score' in stored:
+        return stored
+    if not db:
+        return {'model': 'nightpay-variety-v1', 'score': 0.0, 'variety_index': 0.0, 'features': {}, 'signals': {}}
+    return compute_agent_credibility(db, agent.get('agent_id'), capabilities=capabilities)
+
 
 def _sigmoid(value):
     if value >= 60:
@@ -2152,14 +2335,189 @@ def latest_status_event(db, job_id):
 
 local = threading.local()
 
+# One writer at a time, first-in-first-out. SQLite admits a single writer per
+# database. Its busy handler queues the rest, but not fairly: with dozens of
+# threads of one process waiting for the lock, a request can lose every race
+# for longer than busy_timeout and fail with "database is busy" while requests
+# that came later go through. A ticket queue in front of the lock leaves at
+# most one writer per process waiting on SQLite, so each request's wait is
+# bounded by the queue in front of it.
+class WriteQueue:
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._next_ticket = 0
+        self._serving = 0
+
+    def acquire(self):
+        with self._cond:
+            ticket = self._next_ticket
+            self._next_ticket += 1
+            while ticket != self._serving:
+                self._cond.wait()
+
+    def release(self):
+        with self._cond:
+            self._serving += 1
+            self._cond.notify_all()
+
+
+class WriteGate:
+    """Lets one writer at a time, across every worker process, reach the SQLite
+    write lock. Without the gate each worker waited for that lock on its own
+    back-off (1 to 100 ms): the lock sat idle between writers, and the request
+    that had waited longest polled least often and waited longest still. A
+    kernel file lock waits without the interpreter lock, is handed to waiters
+    when released, and is released if a holder dies. Where fork does not exist
+    there is a single process and the queue below is enough."""
+
+    def __init__(self, path):
+        self._path = path + '.write-lock'
+        self._handle = None
+        self._pid = None
+        self._enabled = hasattr(os, 'fork')
+        try:
+            import fcntl
+            self._fcntl = fcntl
+        except ImportError:
+            self._enabled = False
+
+    def _bind(self):
+        # Opened in each worker after it has forked. A lock belongs to the open
+        # file description, and descriptions inherited across a fork are one
+        # and the same: a lock taken through one would never contend with the
+        # others, and any worker could release it under another's transaction.
+        if self._pid != os.getpid():
+            try:
+                self._handle = os.open(self._path, os.O_CREAT | os.O_RDWR, 0o600)
+            except OSError as exc:
+                self._enabled = False
+                print(f'[nightpay] WARNING: write gate unavailable ({exc}); writers wait on the database lock itself', file=sys.stderr)
+            self._pid = os.getpid()
+
+    def acquire(self):
+        if not self._enabled:
+            return
+        self._bind()
+        if self._handle is not None:
+            self._fcntl.flock(self._handle, self._fcntl.LOCK_EX)  # waits without the GIL
+
+    def release(self):
+        if self._handle is not None:
+            self._fcntl.flock(self._handle, self._fcntl.LOCK_UN)
+
+
+_WRITE_QUEUE = WriteQueue()
+_WRITE_GATE = WriteGate(DB_PATH)
+# 0 falls back to every thread waiting for the database lock on its own.
+MIP_WRITE_QUEUE = _coerce_bool_env('MIP_WRITE_QUEUE', True)
+_WRITE_SQL = ('BEGIN', 'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'CREATE', 'DROP', 'ALTER')
+
+
+def is_write_sql(sql):
+    return str(sql or '').lstrip()[:8].upper().startswith(_WRITE_SQL)
+
+
+class QueuedConnection:
+    """A request connection behind the process write queue: the first write
+    statement of a transaction takes the ticket, commit() and rollback() give
+    it back. A handler that fails mid-transaction has the ticket returned when
+    its request ends (see MIP003Handler.handle_one_request)."""
+
+    def __init__(self, conn):
+        self._conn = conn
+        self._ticket = False
+
+    def _take(self, sql):
+        if not self._ticket and is_write_sql(sql):
+            if not MIP_WRITE_QUEUE:
+                return  # writers wait on the database lock itself
+            _WRITE_QUEUE.acquire()
+            try:
+                _WRITE_GATE.acquire()
+            except BaseException:
+                _WRITE_QUEUE.release()
+                raise
+            self._ticket = True
+
+    def _give_back(self):
+        if self._ticket:
+            self._ticket = False
+            _WRITE_GATE.release()
+            _WRITE_QUEUE.release()
+
+    def abandon(self):
+        """Ends whatever transaction is still open on this thread's connection."""
+        try:
+            if self._conn.in_transaction:
+                self._conn.rollback()
+        finally:
+            self._give_back()
+
+    def execute(self, sql, *args):
+        self._take(sql)
+        return self._conn.execute(sql, *args)
+
+    def executemany(self, sql, *args):
+        self._take(sql)
+        return self._conn.executemany(sql, *args)
+
+    def executescript(self, sql):
+        self._take(sql)
+        return self._conn.executescript(sql)
+
+    def commit(self):
+        try:
+            return self._conn.commit()
+        finally:
+            self._give_back()
+
+    def rollback(self):
+        try:
+            return self._conn.rollback()
+        finally:
+            self._give_back()
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
 def get_db():
     if not hasattr(local, 'conn'):
-        local.conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=5.0)
-        local.conn.execute('PRAGMA journal_mode=WAL')
-        local.conn.execute('PRAGMA busy_timeout=1000')
-        local.conn.execute('PRAGMA synchronous=NORMAL')
-        local.conn.row_factory = sqlite3.Row
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=5.0)
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute(f'PRAGMA busy_timeout={MIP_DB_BUSY_TIMEOUT_MS}')
+        conn.execute('PRAGMA synchronous=NORMAL')
+        conn.execute('PRAGMA wal_autocheckpoint=0')  # the maintenance loop checkpoints
+        # Readers touch far more rows than writers at 100k-agent scale; a larger
+        # page cache keeps catalog/listing scans off the disk.
+        conn.execute('PRAGMA cache_size=-32000')
+        conn.execute('PRAGMA temp_store=MEMORY')
+        conn.row_factory = sqlite3.Row
+        local.conn = QueuedConnection(conn)
     return local.conn
+
+# Short-lived cache for whole-table counts (job totals, availability). Counts
+# are exact between TTLs; the TTL only bounds how often a cold COUNT(*) runs.
+_COUNT_CACHE = {}
+_COUNT_CACHE_LOCK = threading.Lock()
+COUNT_CACHE_TTL_SECONDS = 2.0
+
+def cached_count(key, sql, params=()):
+    now = time.monotonic()
+    with _COUNT_CACHE_LOCK:
+        hit = _COUNT_CACHE.get(key)
+        if hit and now - hit[0] < COUNT_CACHE_TTL_SECONDS:
+            return hit[1]
+    value = int(get_db().execute(sql, params).fetchone()[0] or 0)
+    with _COUNT_CACHE_LOCK:
+        if len(_COUNT_CACHE) > 512:
+            _COUNT_CACHE.clear()
+        _COUNT_CACHE[key] = (now, value)
+    return value
+
+def invalidate_counts():
+    with _COUNT_CACHE_LOCK:
+        _COUNT_CACHE.clear()
 
 # Initialize schema on main thread
 conn = sqlite3.connect(DB_PATH, timeout=5.0)
@@ -2427,6 +2785,109 @@ conn.executescript('''
         ON action_violations(execution_id);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_action_violations_execution_unique
         ON action_violations(execution_id);
+
+    -- Scale indexes: per-agent lookups used by credibility, listings and the
+    -- operator boards were full table scans before these existed.
+    CREATE INDEX IF NOT EXISTS idx_job_claims_agent_id ON job_claims(agent_id, job_id);
+    CREATE INDEX IF NOT EXISTS idx_jobs_assigned_agent ON jobs(assigned_agent_id, status);
+    CREATE INDEX IF NOT EXISTS idx_action_exec_created_at ON action_executions(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_actor_bans_created_at ON actor_bans(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_agent_challenges_used
+        ON agent_challenges(used_at) WHERE used_at IS NOT NULL;
+
+    -- Operator fee ledger: append-only, integer atomic units, one row per
+    -- settled event on every rail. See docs/FEE_LEDGER.md.
+    CREATE TABLE IF NOT EXISTS fee_entries (
+        entry_id       TEXT PRIMARY KEY,
+        created_at     TEXT NOT NULL,
+        kind           TEXT NOT NULL,
+        source         TEXT NOT NULL,
+        reference_id   TEXT NOT NULL,
+        network        TEXT NOT NULL,
+        asset          TEXT NOT NULL,
+        gross_amount   INTEGER NOT NULL,
+        fee_bps        INTEGER NOT NULL,
+        fee_amount     INTEGER NOT NULL,
+        seller_amount  INTEGER NOT NULL,
+        seller_id      TEXT,
+        tx_id          TEXT,
+        state          TEXT NOT NULL DEFAULT 'accrued',
+        batch_id       TEXT,
+        sweep_id       TEXT,
+        meta           TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_fee_entries_reference
+        ON fee_entries(kind, reference_id);
+    CREATE INDEX IF NOT EXISTS idx_fee_entries_state
+        ON fee_entries(state, network, asset);
+    CREATE INDEX IF NOT EXISTS idx_fee_entries_batch ON fee_entries(batch_id);
+
+    CREATE TABLE IF NOT EXISTS fee_batches (
+        batch_id      TEXT PRIMARY KEY,
+        created_at    TEXT NOT NULL,
+        network       TEXT NOT NULL,
+        asset         TEXT NOT NULL,
+        entry_count   INTEGER NOT NULL,
+        fee_total     INTEGER NOT NULL,
+        seller_total  INTEGER NOT NULL,
+        state         TEXT NOT NULL DEFAULT 'open',
+        sweep_id      TEXT,
+        digest        TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS fee_sweeps (
+        sweep_id      TEXT PRIMARY KEY,
+        created_at    TEXT NOT NULL,
+        updated_at    TEXT NOT NULL,
+        network       TEXT NOT NULL,
+        asset         TEXT NOT NULL,
+        amount        INTEGER NOT NULL,
+        entry_count   INTEGER NOT NULL,
+        pay_from      TEXT,
+        pay_to        TEXT,
+        state         TEXT NOT NULL DEFAULT 'prepared',
+        tx_id         TEXT,
+        digest        TEXT NOT NULL,
+        note          TEXT
+    );
+
+    -- Running totals kept in the same transaction as the entries they describe,
+    -- so balance reads never scan the ledger. GET /operator/fees?verify=1
+    -- recomputes them from fee_entries and reports any drift.
+    CREATE TABLE IF NOT EXISTS fee_rollup (
+        network       TEXT NOT NULL,
+        asset         TEXT NOT NULL,
+        kind          TEXT NOT NULL,
+        state         TEXT NOT NULL,
+        entry_count   INTEGER NOT NULL DEFAULT 0,
+        gross_total   INTEGER NOT NULL DEFAULT 0,
+        fee_total     INTEGER NOT NULL DEFAULT 0,
+        seller_total  INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (network, asset, kind, state)
+    );
+
+    CREATE TABLE IF NOT EXISTS fee_seller_rollup (
+        network       TEXT NOT NULL,
+        asset         TEXT NOT NULL,
+        seller_id     TEXT NOT NULL,
+        payable_total INTEGER NOT NULL DEFAULT 0,
+        paid_total    INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (network, asset, seller_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS fee_payouts (
+        payout_id     TEXT PRIMARY KEY,
+        created_at    TEXT NOT NULL,
+        network       TEXT NOT NULL,
+        asset         TEXT NOT NULL,
+        seller_id     TEXT NOT NULL,
+        amount        INTEGER NOT NULL,
+        tx_id         TEXT,
+        note          TEXT
+    );
+
+    -- Reserved-balance lookup in fee_balances(): batches held by prepared sweeps.
+    CREATE INDEX IF NOT EXISTS idx_fee_batches_sweep_state ON fee_batches(network, asset, state);
 ''')
 # Idempotent migration for existing DBs (ALTER TABLE is safe — ignores dup column)
 for col_def in [
@@ -2445,11 +2906,24 @@ for col_def in [
     'ALTER TABLE agents ADD COLUMN artifact_beta_approved INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE action_executions ADD COLUMN tx_hash TEXT',
     'ALTER TABLE action_executions ADD COLUMN ban_policy TEXT',
+    'ALTER TABLE agents ADD COLUMN credibility_score REAL',
+    'ALTER TABLE agents ADD COLUMN credibility_json TEXT',
+    'ALTER TABLE agents ADD COLUMN credibility_at TEXT',
+    'ALTER TABLE agents ADD COLUMN listed INTEGER NOT NULL DEFAULT 0',
 ]:
     try:
         conn.execute(col_def)
     except Exception:
         pass  # column already exists — idempotent
+AGENTS_RANKED_INDEX = 'idx_agents_credibility'
+try:
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agents_credibility "
+        "ON agents(credibility_score DESC, updated_at DESC, agent_id ASC)"
+    )
+    conn.execute('SELECT agent_id FROM agents INDEXED BY idx_agents_credibility LIMIT 1')
+except Exception:
+    AGENTS_RANKED_INDEX = ''
 try:
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_action_exec_tx_hash "
@@ -2495,7 +2969,733 @@ try:
 except Exception as exc:
     print(f'[nightpay] WARNING: jobs_fts unavailable; falling back to LIKE search ({exc})')
 
+# Capability index: one row per (agent, capability), so GET /agents?capability=
+# does not read and parse every profile. Triggers keep it exact for every
+# writer, including code that predates it.
+AGENT_CAPABILITY_TERMS = False
+try:
+    conn.execute(
+        '''CREATE TABLE IF NOT EXISTS agent_capabilities (
+               agent_id TEXT NOT NULL,
+               cap      TEXT NOT NULL,
+               PRIMARY KEY (agent_id, cap)
+           )''')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_agent_capabilities_cap ON agent_capabilities(cap, agent_id)')
+    conn.executescript('''
+        CREATE TRIGGER IF NOT EXISTS agent_capabilities_ai AFTER INSERT ON agents BEGIN
+            INSERT OR IGNORE INTO agent_capabilities(agent_id, cap)
+            SELECT new.agent_id, LOWER(TRIM(j.value))
+            FROM json_each(CASE WHEN json_valid(new.capabilities) THEN new.capabilities ELSE '[]' END) AS j
+            WHERE json_valid(new.capabilities);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS agent_capabilities_ad AFTER DELETE ON agents BEGIN
+            DELETE FROM agent_capabilities WHERE agent_id = old.agent_id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS agent_capabilities_au AFTER UPDATE OF capabilities ON agents BEGIN
+            DELETE FROM agent_capabilities WHERE agent_id = old.agent_id;
+            INSERT OR IGNORE INTO agent_capabilities(agent_id, cap)
+            SELECT new.agent_id, LOWER(TRIM(j.value))
+            FROM json_each(CASE WHEN json_valid(new.capabilities) THEN new.capabilities ELSE '[]' END) AS j
+            WHERE json_valid(new.capabilities);
+        END;
+    ''')
+    conn.execute(
+        '''INSERT OR IGNORE INTO agent_capabilities(agent_id, cap)
+           SELECT a.agent_id, LOWER(TRIM(j.value))
+           FROM agents a, json_each(CASE WHEN json_valid(a.capabilities) THEN a.capabilities ELSE '[]' END) AS j
+           WHERE json_valid(a.capabilities)''')
+    # One row per distinct capability token. A filter is matched against these
+    # few rows instead of every agent-token pair (300,000 at 100k agents, which
+    # cost 55 ms a request); the agents that carry a matching token are then a
+    # lookup in the token index.
+    conn.executescript('''
+        CREATE TABLE IF NOT EXISTS agent_capability_terms (
+            cap TEXT PRIMARY KEY
+        );
+
+        CREATE TRIGGER IF NOT EXISTS agent_capability_terms_ai AFTER INSERT ON agent_capabilities BEGIN
+            INSERT OR IGNORE INTO agent_capability_terms(cap) VALUES (new.cap);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS agent_capability_terms_ad AFTER DELETE ON agent_capabilities BEGIN
+            DELETE FROM agent_capability_terms
+            WHERE cap = old.cap AND NOT EXISTS (SELECT 1 FROM agent_capabilities WHERE cap = old.cap);
+        END;
+    ''')
+    conn.execute('DELETE FROM agent_capability_terms')
+    conn.execute('INSERT OR IGNORE INTO agent_capability_terms(cap) SELECT DISTINCT cap FROM agent_capabilities')
+    conn.commit()
+    AGENT_CAPABILITIES_INDEXED = True
+    AGENT_CAPABILITY_TERMS = True
+except Exception as exc:
+    AGENT_CAPABILITIES_INDEXED = False
+    AGENT_CAPABILITY_TERMS = False
+    print(f'[nightpay] WARNING: agent capability index unavailable; scanning the catalog instead ({exc})')
+
+# `listed` is 1 for an agent with a showcase or at least one standing offer:
+# what GET /agents?showcase_only=1 returns. A trigger keeps it exact, so the
+# filter is an index lookup instead of parsing the metadata of every profile.
+AGENTS_LISTED_COLUMN = False
+try:
+    conn.executescript('''
+        CREATE TRIGGER IF NOT EXISTS agents_listed_ai AFTER INSERT ON agents BEGIN
+            UPDATE agents SET listed = (CASE WHEN COALESCE(new.showcase, '') NOT IN ('', '[]', 'null') THEN 1 ELSE 0 END) |
+                (CASE WHEN json_valid(new.metadata) AND COALESCE(json_array_length(json_extract(new.metadata, '$.service_offers')), 0) > 0 THEN 1 ELSE 0 END)
+            WHERE agent_id = new.agent_id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS agents_listed_au AFTER UPDATE OF showcase, metadata ON agents BEGIN
+            UPDATE agents SET listed = (CASE WHEN COALESCE(new.showcase, '') NOT IN ('', '[]', 'null') THEN 1 ELSE 0 END) |
+                (CASE WHEN json_valid(new.metadata) AND COALESCE(json_array_length(json_extract(new.metadata, '$.service_offers')), 0) > 0 THEN 1 ELSE 0 END)
+            WHERE agent_id = new.agent_id;
+        END;
+
+        CREATE INDEX IF NOT EXISTS idx_agents_listed
+        ON agents(listed, credibility_score DESC, updated_at DESC, agent_id ASC) WHERE listed = 1;
+    ''')
+    conn.execute(
+        'UPDATE agents SET listed = 1 WHERE listed = 0 AND ((COALESCE(showcase, \'\') NOT IN (\'\', \'[]\', \'null\')) '
+        'OR (json_valid(metadata) AND COALESCE(json_array_length(json_extract(metadata, \'$.service_offers\')), 0) > 0))'
+    )
+    conn.commit()
+    AGENTS_LISTED_COLUMN = True
+except Exception as exc:
+    print(f'[nightpay] WARNING: listed flag unavailable; scanning the catalog for showcases ({exc})')
+
+# Full-text index over what a search should find: name, description,
+# capabilities and the text of the standing offers. Triggers keep it in step.
+AGENTS_FTS_AVAILABLE = False
+try:
+    conn.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS agents_fts USING fts5("
+        "agent_id UNINDEXED, name, description, capabilities, offers, tokenize='unicode61 remove_diacritics 2')"
+    )
+    conn.executescript('''
+        CREATE TRIGGER IF NOT EXISTS agents_fts_ai AFTER INSERT ON agents BEGIN
+            INSERT INTO agents_fts(rowid, agent_id, name, description, capabilities, offers)
+            SELECT new.rowid, new.agent_id, COALESCE(new.name, ''), COALESCE(new.description, ''), COALESCE(new.capabilities, ''),
+                   COALESCE((SELECT group_concat(COALESCE(json_extract(o.value, '$.title'), '') || ' ' || COALESCE(json_extract(o.value, '$.description'), ''), ' ') FROM json_each(CASE WHEN json_valid(new.metadata) THEN new.metadata ELSE '{}' END, '$.service_offers') AS o), '');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS agents_fts_ad AFTER DELETE ON agents BEGIN
+            DELETE FROM agents_fts WHERE rowid = old.rowid;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS agents_fts_au AFTER UPDATE OF name, description, capabilities, metadata ON agents BEGIN
+            DELETE FROM agents_fts WHERE rowid = old.rowid;
+            INSERT INTO agents_fts(rowid, agent_id, name, description, capabilities, offers)
+            SELECT new.rowid, new.agent_id, COALESCE(new.name, ''), COALESCE(new.description, ''), COALESCE(new.capabilities, ''),
+                   COALESCE((SELECT group_concat(COALESCE(json_extract(o.value, '$.title'), '') || ' ' || COALESCE(json_extract(o.value, '$.description'), ''), ' ') FROM json_each(CASE WHEN json_valid(new.metadata) THEN new.metadata ELSE '{}' END, '$.service_offers') AS o), '');
+        END;
+    ''')
+    agents_total = int(conn.execute('SELECT COUNT(*) AS n FROM agents').fetchone()[0] or 0)
+    fts_agents_total = int(conn.execute('SELECT COUNT(*) AS n FROM agents_fts').fetchone()[0] or 0)
+    if agents_total > 0 and fts_agents_total == 0:
+        conn.execute(
+            'INSERT INTO agents_fts(rowid, agent_id, name, description, capabilities, offers) '
+            'SELECT a.rowid, a.agent_id, ' + FTS_COLS.format(n='a') + ' ' + OFFERS_SQL.format(m='a.metadata') + ' FROM agents a'
+        )
+    conn.commit()
+    AGENTS_FTS_AVAILABLE = True
+except Exception as exc:
+    print(f'[nightpay] WARNING: agents_fts unavailable; falling back to LIKE search ({exc})')
+
+# Rows that predate stored scores keep NULL until their real score is
+# computed: a bounded batch now, the rest by the maintenance thread. NULL sorts
+# last, so unscored legacy agents sit at the end of the catalog meanwhile.
+try:
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agents_credibility_null ON agents(updated_at) WHERE credibility_score IS NULL"
+    )
+    # Fair rotation for periodic re-scoring: least recently scored first.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agents_credibility_at ON agents(credibility_at) WHERE credibility_json IS NOT NULL"
+    )
+except Exception:
+    pass
+try:
+    legacy = conn.execute(
+        'SELECT agent_id, capabilities FROM agents WHERE credibility_score IS NULL ORDER BY updated_at ASC LIMIT 20000'
+    ).fetchall()
+    backfill_started = time.monotonic()
+    for row in legacy:
+        caps = normalize_string_list(safe_json_loads(row['capabilities'], []), max_items=32, max_len=64)
+        store_agent_credibility(conn, row['agent_id'], compute_agent_credibility(conn, row['agent_id'], capabilities=caps))
+        if time.monotonic() - backfill_started > 5.0:
+            break
+    conn.commit()
+except Exception as exc:
+    print(f'[nightpay] WARNING: credibility backfill deferred to maintenance: {exc}', file=sys.stderr)
+try:
+    SQLITE_JSON1 = int(conn.execute("SELECT json_valid('{}')").fetchone()[0]) == 1
+except Exception:
+    SQLITE_JSON1 = False
+
 conn.close()
+
+# ─── Operator fee ledger ─────────────────────────────────────────────────────
+# One append-only row per settled event on every rail. Amounts are integer
+# atomic units; fee = floor(gross * bps / 10000) and the division remainder
+# stays with the seller, which is the rule receipt.compact enforces in-circuit.
+FEE_KINDS = (
+    'job_fee',            # marketplace cut of a completed bounty/hire
+    'contest_split_fee',  # marketplace cut of a contest bounty split among submitters
+    'split_remainder',    # indivisible specks left over from an even split
+    'x402_api_fee',       # x402 default transfer on a paid API route
+    'x402_action',        # x402 default transfer for a paid board action
+    'x402_escrow_fee',    # marketplace cut of Masumi/x402 escrow job value
+    'forfeit',            # value retained after a terms violation
+)
+FEE_MARKETPLACE_KINDS = ('job_fee', 'contest_split_fee', 'x402_escrow_fee')
+FEE_STATES = ('accrued', 'consolidated', 'swept', 'reversed')
+FEE_MAX_ATOMIC = 10 ** 18
+FEE_CONSOLIDATE_CHUNK = 50000
+# A prepared sweep that is not paid or recorded within this many hours is
+# released by the maintenance loop (its batches reopen). 0 disables.
+FEE_SWEEP_STALE_HOURS = _coerce_int_env('FEE_SWEEP_STALE_HOURS', 24)
+MIDNIGHT_NETWORK = str(os.environ.get('MIDNIGHT_NETWORK', 'preprod') or 'preprod').strip().lower()
+
+def fee_split(gross, bps):
+    """Exact integer split. Returns (fee, seller_amount)."""
+    gross = int(gross)
+    bps = int(bps)
+    if gross < 0 or gross > FEE_MAX_ATOMIC or bps < 0 or bps > 10000:
+        raise ValueError('fee amount or bps out of range')
+    fee = gross * bps // 10000
+    return fee, gross - fee
+
+def fee_network_asset(network, asset):
+    network = str(network or '').strip().lower()
+    asset = str(asset or '').strip()
+    if not re.fullmatch(r'[a-z0-9:_-]{1,40}', network):
+        raise ValueError('invalid network')
+    if not re.fullmatch(r'[A-Za-z0-9._-]{1,120}', asset):
+        raise ValueError('invalid asset')
+    return network, asset
+
+def fee_digest(entry_ids, fee_total, seller_total):
+    payload = {
+        'v': 1,
+        'entries': sorted(str(item) for item in entry_ids),
+        'fee_total': int(fee_total),
+        'seller_total': int(seller_total),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+def sweep_digest(batch_ids, batch_digests, amount):
+    payload = {
+        'v': 1,
+        'batches': sorted(str(item) for item in batch_ids),
+        'batch_digests': sorted(str(item) for item in batch_digests),
+        'amount': int(amount),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+def _fee_rollup_bump(db, network, asset, kind, state, count, gross, fee, seller):
+    db.execute(
+        '''INSERT INTO fee_rollup(network, asset, kind, state, entry_count, gross_total, fee_total, seller_total)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(network, asset, kind, state) DO UPDATE SET
+               entry_count  = entry_count  + excluded.entry_count,
+               gross_total  = gross_total  + excluded.gross_total,
+               fee_total    = fee_total    + excluded.fee_total,
+               seller_total = seller_total + excluded.seller_total''',
+        (network, asset, kind, state, int(count), int(gross), int(fee), int(seller))
+    )
+
+def record_fee_entry(db, *, kind, source, reference_id, network, asset, gross_amount, fee_bps,
+                     seller_id=None, tx_id=None, meta=None, created_at=None):
+    """Append one ledger row. Idempotent on (kind, reference_id).
+
+    Returns (entry_dict, created). Must be called inside the caller's transaction.
+    """
+    if kind not in FEE_KINDS:
+        raise ValueError('invalid fee kind')
+    reference_id = str(reference_id or '').strip()
+    if not reference_id or len(reference_id) > 200:
+        raise ValueError('reference_id is required (<= 200 chars)')
+    network, asset = fee_network_asset(network, asset)
+    fee, seller_amount = fee_split(gross_amount, fee_bps)
+    seller_id = str(seller_id or '').strip()[:128] or None
+    tx_id = str(tx_id or '').strip()[:160] or None
+
+    existing = db.execute(
+        'SELECT * FROM fee_entries WHERE kind = ? AND reference_id = ?',
+        (kind, reference_id)
+    ).fetchone()
+    if existing:
+        return dict(existing), False
+
+    entry_id = 'fe_' + uuid.uuid4().hex
+    created_at = created_at or datetime.now(timezone.utc).isoformat()
+    meta_json = json.dumps(meta, sort_keys=True, separators=(',', ':')) if isinstance(meta, dict) else None
+    db.execute(
+        '''INSERT INTO fee_entries(entry_id, created_at, kind, source, reference_id, network, asset,
+                                 gross_amount, fee_bps, fee_amount, seller_amount, seller_id, tx_id,
+                                 state, meta)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'accrued', ?)''',
+        (entry_id, created_at, kind, str(source)[:40], reference_id, network, asset,
+         int(gross_amount), int(fee_bps), fee, seller_amount, seller_id, tx_id, meta_json)
+    )
+    _fee_rollup_bump(db, network, asset, kind, 'accrued', 1, int(gross_amount), fee, seller_amount)
+    if seller_id:
+        db.execute(
+            '''INSERT INTO fee_seller_rollup(network, asset, seller_id, payable_total, paid_total)
+               VALUES (?, ?, ?, ?, 0)
+               ON CONFLICT(network, asset, seller_id) DO UPDATE SET
+                   payable_total = payable_total + excluded.payable_total''',
+            (network, asset, seller_id, seller_amount)
+        )
+    row = db.execute('SELECT * FROM fee_entries WHERE entry_id = ?', (entry_id,)).fetchone()
+    return dict(row), True
+
+def fee_entry_view(row):
+    item = dict(row)
+    meta = safe_json_loads(item.pop('meta', None), None)
+    if isinstance(meta, dict):
+        item['meta'] = meta
+    return item
+
+def fee_balances(db, network=None, asset=None):
+    """Running totals from the rollup: O(1) in the number of ledger rows."""
+    clauses = []
+    values = []
+    if network:
+        clauses.append('network = ?')
+        values.append(str(network).strip().lower())
+    if asset:
+        clauses.append('asset = ?')
+        values.append(str(asset).strip())
+    where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
+    rows = db.execute(f'SELECT * FROM fee_rollup {where} ORDER BY network, asset, kind, state', tuple(values)).fetchall()
+    buckets = {}
+    for row in rows:
+        key = f"{row['network']}|{row['asset']}"
+        bucket = buckets.setdefault(key, {
+            'network': row['network'],
+            'asset': row['asset'],
+            'gross_volume': 0,
+            'fee_total': 0,
+            'seller_total': 0,
+            'available': {'accrued': 0, 'consolidated': 0, 'reserved': 0, 'amount': 0},
+            'prepared_sweeps': 0,
+            'swept': 0,
+            'reversed': 0,
+            'marketplace_fee': 0,
+            'by_kind': {},
+        })
+        fee = int(row['fee_total'] or 0)
+        state = row['state']
+        # A reversed entry is reported on its own, so that fee_total is the
+        # effective fee: fee_total = available + reserved + swept.
+        if state == 'reversed':
+            bucket['reversed'] += fee
+            continue
+        bucket['gross_volume'] += int(row['gross_total'] or 0)
+        bucket['fee_total'] += fee
+        bucket['seller_total'] += int(row['seller_total'] or 0)
+        bucket['by_kind'][row['kind']] = bucket['by_kind'].get(row['kind'], 0) + fee
+        if row['kind'] in FEE_MARKETPLACE_KINDS:
+            bucket['marketplace_fee'] += fee
+        if state in ('accrued', 'consolidated'):
+            bucket['available'][state] += fee
+        elif state == 'swept':
+            bucket['swept'] += fee
+    # Fees held by a prepared (unpaid) sweep are reserved: they are never swept
+    # twice, and they return to the sweepable balance if that sweep is released.
+    batch_clauses = ["state = 'sweeping'"] + clauses
+    for row in db.execute(
+        f"SELECT network, asset, COUNT(*) AS n, SUM(fee_total) AS f FROM fee_batches WHERE {' AND '.join(batch_clauses)} GROUP BY network, asset",
+        tuple(values),
+    ).fetchall():
+        bucket = buckets.get(f"{row['network']}|{row['asset']}")
+        if bucket is None:
+            continue
+        bucket['available']['reserved'] = int(row['f'] or 0)
+        bucket['prepared_sweeps'] = int(row['n'] or 0)
+    for bucket in buckets.values():
+        available = bucket['available']
+        available['amount'] = available['accrued'] + available['consolidated'] - available['reserved']
+        bucket['fee_bps'] = OPERATOR_FEE_BPS
+    return [buckets[key] for key in sorted(buckets)]
+
+def fee_verify_rollup(db):
+    """Recompute every rollup cell from fee_entries; returns a list of drifts."""
+    actual = {}
+    for row in db.execute(
+        '''SELECT network, asset, kind, state, COUNT(*) AS n, SUM(gross_amount) AS g,
+                  SUM(fee_amount) AS f, SUM(seller_amount) AS s
+           FROM fee_entries GROUP BY network, asset, kind, state'''
+    ).fetchall():
+        actual[(row['network'], row['asset'], row['kind'], row['state'])] = (
+            int(row['n'] or 0), int(row['g'] or 0), int(row['f'] or 0), int(row['s'] or 0)
+        )
+    stored = {}
+    for row in db.execute('SELECT * FROM fee_rollup').fetchall():
+        stored[(row['network'], row['asset'], row['kind'], row['state'])] = (
+            int(row['entry_count'] or 0), int(row['gross_total'] or 0),
+            int(row['fee_total'] or 0), int(row['seller_total'] or 0)
+        )
+    drifts = []
+    for key in set(actual) | set(stored):
+        if actual.get(key, (0, 0, 0, 0)) != stored.get(key, (0, 0, 0, 0)):
+            drifts.append({
+                'network': key[0], 'asset': key[1], 'kind': key[2], 'state': key[3],
+                'from_entries': actual.get(key, [0, 0, 0, 0]),
+                'stored': stored.get(key, [0, 0, 0, 0]),
+            })
+    return drifts
+
+def consolidate_fees(db, network=None, asset=None, max_entries=FEE_CONSOLIDATE_CHUNK):
+    """Fold accrued entries into one batch per (network, asset).
+
+    Any accrued amount can be consolidated at any moment; there is no minimum
+    age or size. Large ledgers are folded in bounded chunks per call.
+    """
+    clauses = ["state = 'accrued'"]
+    values = []
+    if network:
+        clauses.append('network = ?')
+        values.append(str(network).strip().lower())
+    if asset:
+        clauses.append('asset = ?')
+        values.append(str(asset).strip())
+    where = ' AND '.join(clauses)
+    now = datetime.now(timezone.utc).isoformat()
+    batches = []
+    pairs = db.execute(
+        f'SELECT DISTINCT network, asset FROM fee_entries WHERE {where} ORDER BY network, asset',
+        tuple(values)
+    ).fetchall()
+    for pair in pairs:
+        rows = db.execute(
+            f'''SELECT entry_id, fee_amount, seller_amount FROM fee_entries
+                WHERE {where} AND network = ? AND asset = ?
+                ORDER BY created_at ASC, entry_id ASC LIMIT ?''',
+            (*values, pair['network'], pair['asset'], int(max_entries))
+        ).fetchall()
+        if not rows:
+            continue
+        ids = [row['entry_id'] for row in rows]
+        fee_total = sum(int(row['fee_amount']) for row in rows)
+        seller_total = sum(int(row['seller_amount']) for row in rows)
+        batch_id = 'fb_' + uuid.uuid4().hex
+        digest = fee_digest(ids, fee_total, seller_total)
+        db.execute(
+            '''INSERT INTO fee_batches(batch_id, created_at, network, asset, entry_count,
+                                     fee_total, seller_total, state, digest)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)''',
+            (batch_id, now, pair['network'], pair['asset'], len(ids), fee_total, seller_total, digest)
+        )
+        # Chunked so no single statement binds an unbounded parameter list.
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            marks = ','.join(['?'] * len(chunk))
+            kinds = db.execute(
+                f'''SELECT kind, COUNT(*) AS n, SUM(gross_amount) AS g, SUM(fee_amount) AS f, SUM(seller_amount) AS s
+                    FROM fee_entries WHERE entry_id IN ({marks}) GROUP BY kind''',
+                tuple(chunk)
+            ).fetchall()
+            db.execute(
+                f"UPDATE fee_entries SET state = 'consolidated', batch_id = ? WHERE entry_id IN ({marks})",
+                (batch_id, *chunk)
+            )
+            for kind_row in kinds:
+                count = int(kind_row['n'] or 0)
+                gross = int(kind_row['g'] or 0)
+                fee = int(kind_row['f'] or 0)
+                seller = int(kind_row['s'] or 0)
+                _fee_rollup_bump(db, pair['network'], pair['asset'], kind_row['kind'], 'accrued', -count, -gross, -fee, -seller)
+                _fee_rollup_bump(db, pair['network'], pair['asset'], kind_row['kind'], 'consolidated', count, gross, fee, seller)
+        batches.append({
+            'batch_id': batch_id,
+            'network': pair['network'],
+            'asset': pair['asset'],
+            'entry_count': len(ids),
+            'fee_total': fee_total,
+            'seller_total': seller_total,
+            'digest': digest,
+            'state': 'open',
+        })
+    return batches
+
+def create_fee_sweep(db, *, network, asset, pay_to=None, pay_from=None, note=None, batch_id=None):
+    """Open a sweep over every open batch of one (network, asset).
+
+    The sweep amount is the exact sum of the batches it covers. Those batches
+    are reserved until the sweep settles, fails, or is released for staying
+    unpaid, so the same fees are never swept twice. Later accruals, and sweeps
+    over batches consolidated afterwards, are never blocked.
+    """
+    network, asset = fee_network_asset(network, asset)
+    clauses = ["state = 'open'", 'network = ?', 'asset = ?']
+    values = [network, asset]
+    if batch_id:
+        clauses.append('batch_id = ?')
+        values.append(str(batch_id))
+    rows = db.execute(
+        f"SELECT * FROM fee_batches WHERE {' AND '.join(clauses)} ORDER BY created_at ASC, batch_id ASC",
+        tuple(values)
+    ).fetchall()
+    if not rows:
+        return None
+    now = datetime.now(timezone.utc).isoformat()
+    sweep_id = 'fs_' + uuid.uuid4().hex
+    amount = sum(int(row['fee_total']) for row in rows)
+    entry_count = sum(int(row['entry_count']) for row in rows)
+    digest = sweep_digest([row['batch_id'] for row in rows], [row['digest'] for row in rows], amount)
+    db.execute(
+        '''INSERT INTO fee_sweeps(sweep_id, created_at, updated_at, network, asset, amount,
+                               entry_count, pay_from, pay_to, state, digest, note)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', ?, ?)''',
+        (sweep_id, now, now, network, asset, amount, entry_count,
+         str(pay_from or '').strip()[:160] or None, str(pay_to or '').strip()[:160] or None,
+         digest, str(note or '').strip()[:400] or None)
+    )
+    for row in rows:
+        db.execute(
+            "UPDATE fee_batches SET state = 'sweeping', sweep_id = ? WHERE batch_id = ?",
+            (sweep_id, row['batch_id'])
+        )
+    return dict(db.execute('SELECT * FROM fee_sweeps WHERE sweep_id = ?', (sweep_id,)).fetchone())
+
+def settle_fee_sweep(db, sweep_id, *, tx_id=None, state='settled', note=None):
+    """Finalize a sweep. `settled` marks its entries swept; `failed` reopens the batches."""
+    row = db.execute('SELECT * FROM fee_sweeps WHERE sweep_id = ?', (str(sweep_id),)).fetchone()
+    if not row:
+        raise ValueError('sweep not found')
+    if row['state'] not in ('prepared', 'broadcast'):
+        raise ValueError(f'sweep already {row["state"]}')
+    state = str(state or '').strip().lower()
+    if state not in ('settled', 'failed'):
+        raise ValueError('state must be settled or failed')
+    now = datetime.now(timezone.utc).isoformat()
+    tx_id = str(tx_id or '').strip()[:160] or None
+    batches = db.execute('SELECT * FROM fee_batches WHERE sweep_id = ?', (sweep_id,)).fetchall()
+    if state == 'settled':
+        if not tx_id:
+            raise ValueError('tx_id is required to settle a sweep')
+        for batch in batches:
+            kinds = db.execute(
+                '''SELECT kind, COUNT(*) AS n, SUM(gross_amount) AS g, SUM(fee_amount) AS f, SUM(seller_amount) AS s
+                   FROM fee_entries WHERE batch_id = ? GROUP BY kind''',
+                (batch['batch_id'],)
+            ).fetchall()
+            db.execute(
+                "UPDATE fee_entries SET state = 'swept', sweep_id = ?, tx_id = COALESCE(tx_id, ?) WHERE batch_id = ?",
+                (sweep_id, tx_id, batch['batch_id'])
+            )
+            for kind_row in kinds:
+                count = int(kind_row['n'] or 0)
+                gross = int(kind_row['g'] or 0)
+                fee = int(kind_row['f'] or 0)
+                seller = int(kind_row['s'] or 0)
+                _fee_rollup_bump(db, row['network'], row['asset'], kind_row['kind'], 'consolidated', -count, -gross, -fee, -seller)
+                _fee_rollup_bump(db, row['network'], row['asset'], kind_row['kind'], 'swept', count, gross, fee, seller)
+            db.execute("UPDATE fee_batches SET state = 'swept' WHERE batch_id = ?", (batch['batch_id'],))
+    else:
+        for batch in batches:
+            db.execute("UPDATE fee_batches SET state = 'open', sweep_id = NULL WHERE batch_id = ?", (batch['batch_id'],))
+    db.execute(
+        'UPDATE fee_sweeps SET state = ?, tx_id = COALESCE(?, tx_id), updated_at = ?, note = COALESCE(?, note) WHERE sweep_id = ?',
+        (state, tx_id, now, str(note or '').strip()[:400] or None, sweep_id)
+    )
+    return dict(db.execute('SELECT * FROM fee_sweeps WHERE sweep_id = ?', (sweep_id,)).fetchone())
+
+def release_stale_fee_sweeps(db, now_dt=None):
+    """Reopens the batches of prepared sweeps left unpaid for too long.
+
+    A prepared sweep reserves its fees so they are never swept twice; that
+    reservation must not outlive the operator's attention. Returns the ids
+    released. FEE_SWEEP_STALE_HOURS = 0 disables the release.
+    """
+    if FEE_SWEEP_STALE_HOURS <= 0:
+        return []
+    now_dt = now_dt or datetime.now(timezone.utc)
+    cutoff = (now_dt - timedelta(hours=FEE_SWEEP_STALE_HOURS)).isoformat()
+    released = []
+    for sweep in db.execute(
+        "SELECT sweep_id FROM fee_sweeps WHERE state = 'prepared' AND created_at < ? ORDER BY created_at", (cutoff,)
+    ).fetchall():
+        settle_fee_sweep(
+            db, sweep['sweep_id'], state='failed',
+            note=f'released: prepared sweep left unpaid for {FEE_SWEEP_STALE_HOURS}h',
+        )
+        released.append(sweep['sweep_id'])
+        print(f"[nightpay] fee sweep {sweep['sweep_id']} released (unpaid for {FEE_SWEEP_STALE_HOURS}h)", file=sys.stderr)
+    return released
+
+def reverse_fee_entry(db, entry_id, reason):
+    """Operator correction: marks one entry reversed and unwinds its rollup cells."""
+    row = db.execute('SELECT * FROM fee_entries WHERE entry_id = ?', (str(entry_id),)).fetchone()
+    if not row:
+        raise ValueError('entry not found')
+    if row['state'] == 'reversed':
+        raise ValueError('entry already reversed')
+    if row['state'] == 'swept':
+        raise ValueError('cannot reverse an entry that was already swept')
+    if row['batch_id']:
+        batch = db.execute('SELECT state FROM fee_batches WHERE batch_id = ?', (row['batch_id'],)).fetchone()
+        if batch and batch['state'] == 'sweeping':
+            raise ValueError('entry belongs to a prepared sweep; settle or fail that sweep first')
+    now = datetime.now(timezone.utc).isoformat()
+    count, gross, fee, seller = 1, int(row['gross_amount']), int(row['fee_amount']), int(row['seller_amount'])
+    _fee_rollup_bump(db, row['network'], row['asset'], row['kind'], row['state'], -count, -gross, -fee, -seller)
+    _fee_rollup_bump(db, row['network'], row['asset'], row['kind'], 'reversed', count, gross, fee, seller)
+    if row['seller_id'] and seller:
+        db.execute(
+            '''UPDATE fee_seller_rollup SET payable_total = payable_total - ?
+               WHERE network = ? AND asset = ? AND seller_id = ?''',
+            (seller, row['network'], row['asset'], row['seller_id'])
+        )
+    if row['batch_id']:
+        db.execute(
+            '''UPDATE fee_batches SET entry_count = MAX(entry_count - 1, 0),
+                                    fee_total = MAX(fee_total - ?, 0),
+                                    seller_total = MAX(seller_total - ?, 0)
+               WHERE batch_id = ?''',
+            (fee, seller, row['batch_id'])
+        )
+    meta = safe_json_loads(row['meta'], {})
+    if not isinstance(meta, dict):
+        meta = {}
+    meta['reversed_at'] = now
+    meta['reverse_reason'] = str(reason or '').strip()[:400]
+    db.execute(
+        "UPDATE fee_entries SET state = 'reversed', batch_id = NULL, meta = ? WHERE entry_id = ?",
+        (json.dumps(meta, sort_keys=True, separators=(',', ':')), row['entry_id'])
+    )
+    return fee_entry_view(db.execute('SELECT * FROM fee_entries WHERE entry_id = ?', (row['entry_id'],)).fetchone())
+
+def job_fee_reference(job_id):
+    return f'job:{job_id}'
+
+def service_order_asset(db, job_id):
+    """(network, asset) a paid service order was funded in, or None when the
+    job is not one. The order's terms live in the encrypted private input the
+    buyer's checkout recorded; the payment itself is Cardano, through Masumi."""
+    row = db.execute('SELECT input_data FROM jobs WHERE job_id = ?', (job_id,)).fetchone()
+    if not row:
+        return None
+    stored = safe_json_loads(row['input_data'], {})
+    if not isinstance(stored, dict) or not stored.get('encrypted_service_input'):
+        return None
+    try:
+        private_input = decode_service_input(job_id, stored)
+    except Exception:
+        return None  # unreadable terms: the entry stays in NIGHT rather than failing the settlement
+    order = private_input.get('service_order') if isinstance(private_input, dict) else None
+    if not isinstance(order, dict):
+        return None
+    amounts = order.get('masumi_amounts') or []
+    unit = str(amounts[0].get('unit') or '').strip().lower() if amounts and isinstance(amounts[0], dict) else ''
+    return 'cardano:' + str(order.get('masumi_network') or 'Preprod').strip().lower(), unit if unit and unit != 'lovelace' else 'lovelace'
+
+
+def accrue_job_settlement_fee(db, job_id, amount_specks, seller_id=None, kind='job_fee', meta=None):
+    """Record the marketplace cut of a settled job exactly once.
+
+    A job funded in Cardano, through the x402 Masumi escrow route or a paid
+    service order, is denominated in that asset; every other job is NIGHT specks.
+    """
+    binding = db.execute(
+        'SELECT transfer_method, network, asset, amount, tx_id FROM x402_payments WHERE job_id = ?',
+        (job_id,)
+    ).fetchone()
+    tx_id = None
+    if binding and str(binding['transfer_method'] or '') == 'masumi':
+        kind = 'x402_escrow_fee'
+        try:
+            gross = int(str(binding['amount'] or '0'))
+        except ValueError:
+            gross = 0
+        network, asset, bps = binding['network'] or 'cardano:preprod', binding['asset'] or 'lovelace', X402_FEE_BPS_ESCROW
+        tx_id = binding['tx_id']
+    else:
+        gross = int(amount_specks or 0)
+        network, asset, bps = f'midnight:{MIDNIGHT_NETWORK}', FEE_ASSET_NIGHT, OPERATOR_FEE_BPS
+        paid_in = service_order_asset(db, job_id) if gross > 0 else None
+        if paid_in:
+            kind, (network, asset), bps = 'x402_escrow_fee', paid_in, X402_FEE_BPS_ESCROW
+    if gross <= 0:
+        return None, False
+    return record_fee_entry(
+        db,
+        kind=kind,
+        source='job',
+        reference_id=job_fee_reference(job_id),
+        network=network,
+        asset=asset,
+        gross_amount=gross,
+        fee_bps=bps,
+        seller_id=seller_id,
+        tx_id=tx_id,
+        meta=meta,
+    )
+
+def refresh_agent_credibility(db, agent_id, capabilities=None):
+    """Recompute and persist one agent's credibility (score and assessment).
+
+    Called whenever an agent's own record changes (verify, profile, claim,
+    completion). The assessment also depends on other agents' claims on shared
+    jobs, so the maintenance loop re-scores every agent in rotation; between
+    those, a listing shows the last stored value.
+    """
+    agent_id = str(agent_id or '').strip()
+    if not agent_id:
+        return None
+    if capabilities is None:
+        row = db.execute('SELECT capabilities FROM agents WHERE agent_id = ?', (agent_id,)).fetchone()
+        if not row:
+            return None
+        capabilities = normalize_string_list(safe_json_loads(row['capabilities'], []), max_items=32, max_len=64)
+    return store_agent_credibility(db, agent_id, compute_agent_credibility(db, agent_id, capabilities=capabilities))
+
+# ─── Request admission: rate limit + in-flight cap ───────────────────────────
+# Keys are the verified-agent token when present, else the client address our
+# reverse proxy appended, else nothing. Direct loopback connections (operator
+# tooling, local agents) carry no proxy hop and are not limited.
+_IN_FLIGHT = threading.BoundedSemaphore(MIP_MAX_IN_FLIGHT)
+_IN_FLIGHT_WAIT_SECONDS = 5.0
+_RATE_BUCKETS = {}
+_RATE_LOCK = threading.Lock()
+
+def _client_rate_key(headers):
+    token = str(headers.get('X-Agent-Token') or '').strip()
+    if token:
+        return 'agent:' + hashlib.sha256(token.encode()).hexdigest()[:32]
+    forwarded = str(headers.get('X-Forwarded-For') or '').strip()
+    if forwarded:
+        # Only the last hop was appended by our own proxy; earlier entries are
+        # client-supplied and must not pick the bucket.
+        last = forwarded.split(',')[-1].strip()
+        if last:
+            return 'ip:' + hashlib.sha256(last.encode()).hexdigest()[:32]
+    return None
+
+def _rate_allow(key):
+    """Token bucket per client. Returns (allowed, retry_after_seconds)."""
+    if not MIP_RATE_LIMIT_RPM or not key:
+        return True, 0.0
+    now = time.monotonic()
+    capacity = float(MIP_RATE_LIMIT_BURST)
+    refill = MIP_RATE_LIMIT_RPM / 60.0
+    with _RATE_LOCK:
+        tokens, updated = _RATE_BUCKETS.get(key, (capacity, now))
+        tokens = min(capacity, tokens + (now - updated) * refill)
+        if tokens >= 1.0:
+            _RATE_BUCKETS[key] = (tokens - 1.0, now)
+            return True, 0.0
+        _RATE_BUCKETS[key] = (tokens, now)
+        return False, max(1.0, (1.0 - tokens) / refill)
+
+def _rate_prune(max_idle_seconds=900.0):
+    now = time.monotonic()
+    with _RATE_LOCK:
+        for key in [k for k, (_, updated) in _RATE_BUCKETS.items() if now - updated > max_idle_seconds]:
+            _RATE_BUCKETS.pop(key, None)
 
 # ─── HTTP handler ─────────────────────────────────────────────────────────────
 
@@ -2503,13 +3703,89 @@ class X402BindingConflict(Exception):
     """Raised when a terms digest or transaction was already bound."""
 
 
+# While the WAL is being truncated, new requests wait a few milliseconds so
+# the checkpoint finds a moment with no reader on an old snapshot. Without it,
+# a server under sustained load always has one, the checkpoint never completes
+# and the WAL grows without bound. The wait is bounded and fails open.
+MIP_PAUSE_FLAG = DB_PATH + '.pause'
+MIP_PAUSE_MAX_SECONDS = 0.5
+MIP_PAUSE_DRAIN_SECONDS = 0.05
+# A blocking checkpoint holds the writer lock while it waits for readers, and
+# every write in the system queues behind it. So it gives up quickly instead of
+# waiting out the busy timeout, and the maintenance loop tries again with a
+# longer drain. The drain never takes more than 40% of the busy timeout: a
+# request paused by it must still have time to get the lock afterwards.
+MIP_WAL_CHECKPOINT_WAIT_MS = max(50, _coerce_int_env('MIP_WAL_CHECKPOINT_WAIT_MS', 500))
+MIP_WAL_DRAIN_MAX_SECONDS = max(MIP_PAUSE_DRAIN_SECONDS, min(2.0, MIP_DB_BUSY_TIMEOUT_MS / 1000.0 * 0.4))
+
+
+def _pause_budget():
+    """Seconds a request may be held by the pause in effect, or None without one."""
+    try:
+        with open(MIP_PAUSE_FLAG) as handle:
+            value = float((handle.read(16) or '').strip() or MIP_PAUSE_MAX_SECONDS)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return MIP_PAUSE_MAX_SECONDS
+    return max(MIP_PAUSE_MAX_SECONDS, min(MIP_PAUSE_MAX_SECONDS + MIP_WAL_DRAIN_MAX_SECONDS, value))
+
+
+def _wait_while_paused():
+    budget = _pause_budget()
+    if budget is None:
+        return
+    deadline = time.monotonic() + budget
+    while time.monotonic() < deadline:
+        time.sleep(0.004)
+        if _pause_budget() is None:
+            return
+
+
 class MIP003Handler(http.server.BaseHTTPRequestHandler):
+    # Keep-alive: agents poll frequently and a new TCP connection per request
+    # was the dominant cost at high agent counts. Idle connections are closed
+    # after MIP_KEEPALIVE_SECONDS so they do not pin a thread.
+    protocol_version = 'HTTP/1.1'
+    timeout = MIP_KEEPALIVE_SECONDS
+    # Responses are small. With Nagle on, a segment sent after an unacknowledged
+    # one waits for the peer's delayed ACK: 40 ms on Linux, more on Windows.
+    disable_nagle_algorithm = True
+
     def log_message(self, fmt, *args):
         print(f'[nightpay] {args[0]}')
 
+    def log_error(self, fmt, *args):
+        message = fmt % args if args else fmt
+        if 'timed out' in message:
+            return  # idle keep-alive close, not an error
+        print(f'[nightpay] {message}', file=sys.stderr)
+
+    def parse_request(self):
+        ok = super().parse_request()
+        if not ok:
+            return ok
+        allowed, retry_after = _rate_allow(_client_rate_key(self.headers))
+        if not allowed:
+            self.close_connection = True
+            self.respond(429, {
+                'error': 'rate_limit_exceeded',
+                'limit_rpm': MIP_RATE_LIMIT_RPM,
+                'retry_after_seconds': int(math.ceil(retry_after)),
+            }, {'Retry-After': str(int(math.ceil(retry_after)))})
+            return False
+        if not _IN_FLIGHT.acquire(timeout=_IN_FLIGHT_WAIT_SECONDS):
+            self.close_connection = True
+            self.respond(503, {'error': 'server busy, retry request'}, {'Retry-After': '1'})
+            return False
+        self._flight_held = True
+        _wait_while_paused()
+        return ok
+
     def handle_one_request(self):
-        # Prevent lock/handler exceptions from dropping TCP connections without JSON.
+        self._flight_held = False
         try:
+            # Prevent lock/handler exceptions from dropping TCP connections without JSON.
             return super().handle_one_request()
         except sqlite3.OperationalError as exc:
             message = str(exc).strip() or 'database error'
@@ -2525,6 +3801,10 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 pass
             return
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # The peer went away mid-response; nothing left to write to.
+            self.close_connection = True
+            return
         except Exception as exc:
             print(f'[nightpay] unhandled request error: {exc}', file=sys.stderr)
             traceback.print_exc()
@@ -2533,6 +3813,13 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 pass
             return
+        finally:
+            if self._flight_held:
+                self._flight_held = False
+                _IN_FLIGHT.release()
+            conn = getattr(local, 'conn', None)
+            if conn is not None:
+                conn.abandon()  # a failed handler must not keep a transaction, or the write queue, open
 
     def _get_allowed_origin(self):
         origin = self.headers.get('Origin')
@@ -3112,6 +4399,9 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
             self._x402_payment_response_b64 = self._x402_b64_json(settle_result)
         elif pending:
             self._x402_pending_settlement = None
+        if code >= 400:
+            # The request body may be unread; never reuse the connection.
+            self.close_connection = True
         body = json.dumps(data).encode()
         self.send_response(code)
         self.send_header('Content-Type', 'application/json')
@@ -3129,8 +4419,13 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                 continue
             self.send_header(str(key), str(value))
         self.send_header('Content-Length', str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        # Headers and body leave in a single write (one segment, one syscall):
+        # what end_headers() does, with the body appended.
+        if self.request_version != 'HTTP/0.9':
+            self._headers_buffer.append(b'\r\n')
+        head = b''.join(getattr(self, '_headers_buffer', None) or [])
+        self._headers_buffer = []
+        self.wfile.write(head + body)
 
     def do_OPTIONS(self):
         self.send_response(200)
@@ -3140,6 +4435,7 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
         self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, X-Agent-Token, X-Idempotency-Key, PAYMENT-SIGNATURE, X-PAYMENT-SIGNATURE')
         self.send_header('Access-Control-Expose-Headers', 'PAYMENT-REQUIRED, PAYMENT-RESPONSE')
+        self.send_header('Content-Length', '0')
         self.end_headers()
 
     def _proxy_ollama(self, path_only):
@@ -3261,10 +4557,10 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
 
     def _cleanup_agent_challenges(self, db, now_iso=None):
         cutoff = now_iso or datetime.now(timezone.utc).isoformat()
-        db.execute(
-            'DELETE FROM agent_challenges WHERE used_at IS NOT NULL OR expires_at <= ?',
-            (cutoff,)
-        )
+        # Two indexed statements: the previous OR predicate forced a full scan
+        # of the challenge table on every challenge issued and verified.
+        db.execute('DELETE FROM agent_challenges WHERE expires_at <= ?', (cutoff,))
+        db.execute('DELETE FROM agent_challenges WHERE used_at IS NOT NULL')
 
     def _verify_agent_identity_token(self, db, token, expected_agent_id=None):
         raw_token = str(token or '').strip()
@@ -3444,13 +4740,7 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
 
         capabilities = normalize_string_list(safe_json_loads(agent.get('capabilities'), []), max_items=32, max_len=64)
         showcase = normalize_showcase_entries(safe_json_loads(agent.get('showcase'), []), max_items=8)
-        credibility = compute_agent_credibility(db, agent.get('agent_id'), capabilities=capabilities) if db else {
-            'model': 'nightpay-variety-v1',
-            'score': 0.0,
-            'variety_index': 0.0,
-            'features': {},
-            'signals': {}
-        }
+        credibility = agent_credibility_for_view(db, agent, capabilities)
 
         addresses = []
         address_seen = set()
@@ -3602,62 +4892,120 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                 'agents': [],
             }, ''
 
-        scan_limit = max((offset + limit) * 3, 120)
-        if scan_limit > 600:
-            scan_limit = 600
-        rows = db.execute(
-            'SELECT * FROM agents ORDER BY updated_at DESC LIMIT ?',
-            (scan_limit,)
-        ).fetchall()
-        profiles = []
-        identity_map = latest_agent_identities_map(db, [row['agent_id'] for row in rows])
-        for row in rows:
-            profile = self._nightpay_agent_profile(
-                row,
-                db=db,
-                identity_row=identity_map.get(str(row['agent_id'] or '').strip())
-            )
-            caps = [str(c).strip().lower() for c in profile.get('capabilities', []) if str(c).strip()]
-            if capability_filter:
-                if not any(capability_filter in cap for cap in caps):
-                    continue
-            if query_filter:
-                haystack = ' '.join([
-                    str(profile.get('name') or '').lower(),
-                    str(profile.get('description') or '').lower(),
-                    ' '.join(caps),
-                    ' '.join(str(o.get('title', '')) + ' ' + str(o.get('description', '')) for o in profile.get('service_offers', []) if isinstance(o, dict)),
-                ])
-                if query_filter not in haystack:
-                    continue
-            if showcase_only and not profile.get('showcase') and not profile.get('service_offers'):
-                continue
-            profiles.append(profile)
-
-        if sort_by == 'updated_at':
-            profiles.sort(key=lambda p: str(p.get('updated_at') or ''), reverse=True)
+        # Filter, count and page in SQL over the whole roster. The previous
+        # implementation considered only the newest 600 rows and filtered in
+        # Python, which made older agents unreachable and under-reported total.
+        ranked = None
+        if (capability_filter or query_filter) and sort_by == 'credibility' and not showcase_only and AGENTS_RANKED_INDEX:
+            ranked = self._ranked_agent_page(db, capability_filter, query_filter, limit, offset)
+        if ranked is not None:
+            page_items, total = ranked
         else:
-            profiles.sort(
-                key=lambda p: (
-                    float(p.get('credibility_score') or 0.0),
-                    str(p.get('updated_at') or '')
-                ),
-                reverse=True
+            where, values = agent_catalog_filter(
+                db,
+                capability=capability_filter,
+                query=query_filter,
+                showcase_only=showcase_only,
             )
-
-        page_items = profiles[offset:offset + limit]
+            where_sql = ('WHERE ' + ' AND '.join(where)) if where else ''
+            if where_sql:
+                total = int(db.execute(
+                    f'SELECT COUNT(*) FROM agents a {where_sql}', tuple(values)
+                ).fetchone()[0] or 0)
+            else:
+                total = cached_count(('agents', 'total'), 'SELECT COUNT(*) FROM agents')
+            if sort_by == 'updated_at':
+                order = 'a.updated_at DESC, a.agent_id ASC'
+            else:
+                order = 'a.credibility_score DESC, a.updated_at DESC, a.agent_id ASC'
+            rows = db.execute(
+                f'SELECT a.* FROM agents a {where_sql} ORDER BY {order} LIMIT ? OFFSET ?',
+                (*values, limit, offset)
+            ).fetchall()
+            identity_map = latest_agent_identities_map(db, [row['agent_id'] for row in rows])
+            page_items = [
+                self._nightpay_agent_profile(
+                    row,
+                    db=db,
+                    identity_row=identity_map.get(str(row['agent_id'] or '').strip())
+                )
+                for row in rows
+            ]
         return {
             'count': len(page_items),
-            'total': len(profiles),
+            'total': total,
             'limit': limit,
             'offset': offset,
             'page': page,
             'status': status_filter,
-            'has_more': (offset + limit) < len(profiles),
+            'has_more': (offset + len(page_items)) < total,
             'agents': page_items,
         }, ''
 
     # ── GET ──────────────────────────────────────────────────────────────────
+
+    def _ranked_agent_page(self, db, capability, query, limit, offset):
+        """A credibility-ordered page of a filtered catalog, and how many agents
+        the filter matches. The matches come from their indexes (capability
+        tokens, full-text search) and the roster is then walked in ranking
+        order only as far as the page asked for. Fetching and sorting every
+        match instead cost 130 ms for a common capability and 360 ms for a
+        search term that matches most of a 100k-agent roster, on every request.
+        Returns None when a filter has no index to read from."""
+        predicates, values = [], []
+        capability_count = None
+        if capability:
+            if not AGENT_CAPABILITIES_INDEXED:
+                return None
+            predicate, predicate_values, capability_count, count_values = capability_filter_sql(db, capability)
+            if capability_count == 'SELECT 0':
+                return [], 0
+            predicates.append(predicate)
+            values.extend(predicate_values)
+        if query:
+            fts_query = build_jobs_fts_query(query) if AGENTS_FTS_AVAILABLE else None
+            if not fts_query:
+                return None
+            predicates.append('a.rowid IN (SELECT rowid FROM agents_fts WHERE agents_fts MATCH ?)')
+            values.append(fts_query)
+        if len(predicates) == 2:
+            count_sql = 'SELECT COUNT(*) FROM agents a WHERE ' + ' AND '.join(predicates)
+            count_values = tuple(values)
+        elif capability_count is not None:
+            # An agent with two matching capability tokens still counts once.
+            count_sql, count_values = capability_count, count_values
+        elif capability:
+            count_sql = 'SELECT COUNT(*) FROM agents a WHERE ' + predicates[0]
+            count_values = tuple(values)
+        else:
+            count_sql = 'SELECT COUNT(*) FROM agents_fts WHERE agents_fts MATCH ?'
+            count_values = (values[0],)
+        total = int(db.execute(count_sql, count_values).fetchone()[0] or 0)
+        if offset >= total:
+            return [], total
+        where_sql = ' AND '.join(predicates)
+        ids = [row[0] for row in db.execute(
+            f'SELECT a.agent_id FROM agents a INDEXED BY {AGENTS_RANKED_INDEX} WHERE {where_sql} '
+            'ORDER BY a.credibility_score DESC, a.updated_at DESC, a.agent_id ASC LIMIT ? OFFSET ?',
+            (*values, limit, offset)
+        ).fetchall()]
+        if not ids:
+            return [], total
+        placeholders = ','.join('?' * len(ids))
+        rows = db.execute(
+            f'SELECT * FROM agents WHERE agent_id IN ({placeholders}) '
+            'ORDER BY credibility_score DESC, updated_at DESC, agent_id ASC',
+            tuple(ids)
+        ).fetchall()
+        identity_map = latest_agent_identities_map(db, ids)
+        return [
+            self._nightpay_agent_profile(
+                row,
+                db=db,
+                identity_row=identity_map.get(str(row['agent_id'] or '').strip())
+            )
+            for row in rows
+        ], total
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -3693,9 +5041,9 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
             return
 
         elif path_only == '/availability':
-            db = get_db()
-            total  = db.execute('SELECT COUNT(*) FROM jobs').fetchone()[0]
-            active = db.execute('SELECT COUNT(*) FROM jobs WHERE status = ?', ('running',)).fetchone()[0]
+            total  = cached_count(('availability', 'total'), 'SELECT COUNT(*) FROM jobs')
+            active = cached_count(('availability', 'active'), 'SELECT COUNT(*) FROM jobs WHERE status = ?', ('running',))
+            agents_total = cached_count(('availability', 'agents'), 'SELECT COUNT(*) FROM agents')
             self.respond(200, {
                 'status': 'available',
                 'service_orders': {
@@ -3706,6 +5054,8 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                 },
                 'total_jobs': total,
                 'active_jobs': active,
+                'total_agents': agents_total,
+                'fee_bps': OPERATOR_FEE_BPS,
                 'potential_use_cases_count': len(POTENTIAL_USE_CASES),
                 'x402': {
                     'version': 2,
@@ -4194,11 +5544,15 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                 return
             try:
                 limit = int(params.get('limit', ['100'])[0])
+                offset = int(params.get('offset', ['0'])[0])
             except ValueError:
-                self.respond(400, {'error': 'limit must be an integer'})
+                self.respond(400, {'error': 'limit and offset must be integers'})
                 return
             if limit < 1 or limit > 500:
                 self.respond(400, {'error': 'limit must be between 1 and 500'})
+                return
+            if offset < 0:
+                self.respond(400, {'error': 'offset must be >= 0'})
                 return
             action_id = str(params.get('action_id', [''])[0]).strip()
             status = str(params.get('status', [''])[0]).strip().lower()
@@ -4220,12 +5574,53 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
             db = get_db()
             rows = db.execute(
                 f'''SELECT * FROM action_executions {where}
-                    ORDER BY created_at DESC LIMIT ?''',
-                (*values, limit)
+                    ORDER BY created_at DESC LIMIT ? OFFSET ?''',
+                (*values, limit, offset)
             ).fetchall()
             self.respond(200, {
                 'executions': [self._action_execution_view(row) for row in rows],
                 'count': len(rows),
+                'offset': offset,
+                'has_more': len(rows) == limit,
+            })
+
+        elif path_only == '/operator/x402/receipts':
+            # Settled payment claims, used by `fees reconcile` to rebuild ledger rows.
+            if not self._operator_bearer_ok():
+                self.respond(401, {'error': 'operator bearer auth required'})
+                return
+            try:
+                limit = int(params.get('limit', ['200'])[0])
+                offset = int(params.get('offset', ['0'])[0])
+            except ValueError:
+                self.respond(400, {'error': 'limit and offset must be integers'})
+                return
+            if limit < 1 or limit > 500 or offset < 0:
+                self.respond(400, {'error': 'limit must be 1..500 and offset >= 0'})
+                return
+            status = str(params.get('status', ['settled'])[0]).strip().lower() or 'settled'
+            rows = get_db().execute(
+                'SELECT * FROM x402_receipts WHERE status = ? ORDER BY created_at DESC LIMIT ? OFFSET ?',
+                (status, limit, offset)
+            ).fetchall()
+            self.respond(200, {
+                'receipts': [
+                    {
+                        'receipt_id': row['receipt_id'],
+                        'signature_digest': row['signature_digest'],
+                        'tx_id': row['tx_id'],
+                        'network': row['network'],
+                        'asset': row['asset'],
+                        'amount': row['amount'],
+                        'route': row['route'],
+                        'status': row['status'],
+                        'created_at': row['created_at'],
+                    }
+                    for row in rows
+                ],
+                'count': len(rows),
+                'offset': offset,
+                'has_more': len(rows) == limit,
             })
 
         elif path_only == '/operator/actions/bans':
@@ -4262,6 +5657,144 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                 'bans': bans,
                 'count': len(bans),
             })
+
+        elif path_only == '/operator/fees':
+            # GET /operator/fees?network=&asset=&state=&kind=&limit=&offset=&verify=1&detail=1
+            if not self._operator_bearer_ok():
+                self.respond(401, {'error': 'operator bearer auth required'})
+                return
+            db = get_db()
+            network = str(params.get('network', [''])[0]).strip().lower()
+            asset = str(params.get('asset', [''])[0]).strip()
+            state = str(params.get('state', [''])[0]).strip().lower()
+            kind = str(params.get('kind', [''])[0]).strip().lower()
+            if state and state not in FEE_STATES:
+                self.respond(400, {'error': f'state must be one of: {", ".join(FEE_STATES)}'})
+                return
+            if kind and kind not in FEE_KINDS:
+                self.respond(400, {'error': f'kind must be one of: {", ".join(FEE_KINDS)}'})
+                return
+            pending_row = db.execute(
+                '''SELECT COUNT(*) AS n, COALESCE(SUM(amount_specks), 0) AS amount
+                   FROM jobs WHERE status IN ('awaiting_approval', 'multisig_pending')'''
+            ).fetchone()
+            pending_amount = int(pending_row['amount'] or 0)
+            payload = {
+                'fee_bps': OPERATOR_FEE_BPS,
+                'balances': fee_balances(db, network or None, asset or None),
+                'pending': {
+                    'jobs': int(pending_row['n'] or 0),
+                    'estimated_fee': pending_amount * OPERATOR_FEE_BPS // 10000,
+                    'note': '2% of jobs awaiting completion; recorded when each job settles',
+                },
+            }
+            if str(params.get('verify', ['0'])[0]).strip().lower() in ('1', 'true', 'yes'):
+                payload['rollup_drift'] = fee_verify_rollup(db)
+            if str(params.get('detail', ['0'])[0]).strip().lower() in ('1', 'true', 'yes'):
+                try:
+                    limit = int(params.get('limit', ['100'])[0])
+                    offset = int(params.get('offset', ['0'])[0])
+                except ValueError:
+                    self.respond(400, {'error': 'limit and offset must be integers'})
+                    return
+                if limit < 1 or limit > 500 or offset < 0:
+                    self.respond(400, {'error': 'limit must be 1..500 and offset >= 0'})
+                    return
+                clauses, values = [], []
+                if network:
+                    clauses.append('network = ?')
+                    values.append(network)
+                if asset:
+                    clauses.append('asset = ?')
+                    values.append(asset)
+                if state:
+                    clauses.append('state = ?')
+                    values.append(state)
+                if kind:
+                    clauses.append('kind = ?')
+                    values.append(kind)
+                where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
+                total = int(db.execute(f'SELECT COUNT(*) FROM fee_entries {where}', tuple(values)).fetchone()[0] or 0)
+                rows = db.execute(
+                    f'SELECT * FROM fee_entries {where} ORDER BY created_at DESC, entry_id DESC LIMIT ? OFFSET ?',
+                    (*values, limit, offset)
+                ).fetchall()
+                payload['entries'] = [fee_entry_view(row) for row in rows]
+                payload['entries_total'] = total
+                payload['limit'] = limit
+                payload['offset'] = offset
+            self.respond(200, payload)
+
+        elif path_only == '/operator/fees/batches':
+            if not self._operator_bearer_ok():
+                self.respond(401, {'error': 'operator bearer auth required'})
+                return
+            try:
+                limit = int(params.get('limit', ['100'])[0])
+            except ValueError:
+                self.respond(400, {'error': 'limit must be an integer'})
+                return
+            if limit < 1 or limit > 500:
+                self.respond(400, {'error': 'limit must be between 1 and 500'})
+                return
+            state = str(params.get('state', [''])[0]).strip().lower()
+            clauses, values = [], []
+            if state:
+                clauses.append('state = ?')
+                values.append(state)
+            where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
+            rows = get_db().execute(
+                f'SELECT * FROM fee_batches {where} ORDER BY created_at DESC LIMIT ?', (*values, limit)
+            ).fetchall()
+            self.respond(200, {'batches': [dict(row) for row in rows], 'count': len(rows)})
+
+        elif path_only == '/operator/fees/sweeps':
+            if not self._operator_bearer_ok():
+                self.respond(401, {'error': 'operator bearer auth required'})
+                return
+            try:
+                limit = int(params.get('limit', ['100'])[0])
+            except ValueError:
+                self.respond(400, {'error': 'limit must be an integer'})
+                return
+            if limit < 1 or limit > 500:
+                self.respond(400, {'error': 'limit must be between 1 and 500'})
+                return
+            sweep_filter = str(params.get('sweep_id', [''])[0]).strip().lower()
+            clauses, values = [], []
+            if sweep_filter:
+                clauses.append('sweep_id = ?')
+                values.append(sweep_filter)
+            where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
+            rows = get_db().execute(
+                f'SELECT * FROM fee_sweeps {where} ORDER BY created_at DESC LIMIT ?', (*values, limit)
+            ).fetchall()
+            self.respond(200, {'sweeps': [dict(row) for row in rows], 'count': len(rows)})
+
+        elif path_only == '/operator/fees/sellers':
+            # Consolidated payables owed to agents/providers per asset.
+            if not self._operator_bearer_ok():
+                self.respond(401, {'error': 'operator bearer auth required'})
+                return
+            clauses, values = [], []
+            network = str(params.get('network', [''])[0]).strip().lower()
+            asset = str(params.get('asset', [''])[0]).strip()
+            if network:
+                clauses.append('network = ?')
+                values.append(network)
+            if asset:
+                clauses.append('asset = ?')
+                values.append(asset)
+            where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
+            rows = get_db().execute(
+                f'''SELECT network, asset, seller_id, payable_total, paid_total,
+                           (payable_total - paid_total) AS owed
+                    FROM fee_seller_rollup {where}
+                    ORDER BY owed DESC, seller_id ASC LIMIT 1000''',
+                tuple(values)
+            ).fetchall()
+            owed_total = sum(int(row['owed'] or 0) for row in rows)
+            self.respond(200, {'sellers': [dict(row) for row in rows], 'count': len(rows), 'owed_total': owed_total})
 
         elif path_only == '/jobs':
             # GET /jobs?status=<value>&limit=<n>&offset=<n>&cursor=<token>&approved_before=<iso8601>&search=<text>&visibility=<all|public|hidden>
@@ -4417,19 +5950,23 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
             count_sql = 'SELECT COUNT(*) AS total FROM jobs j '
             if where_base:
                 count_sql += 'WHERE ' + ' AND '.join(where_base)
-            total_matches = int(db.execute(count_sql, tuple(query_params_base)).fetchone()['total'])
+            total_matches = cached_count(
+                ('jobs', query_fingerprint, count_sql, tuple(query_params_base)),
+                count_sql,
+                tuple(query_params_base)
+            )
 
+            # Per-row correlated counts: three indexed lookups per row on the
+            # page. The previous uncorrelated GROUP BY joins materialized every
+            # claim and vote in the database on each call.
             sql = (
                 'SELECT j.job_id, j.status, j.started_at, j.updated_at, j.approved_at, j.amount_specks, j.input_data, j.assigned_agent_id, j.visibility, '
-                'COALESCE(c.claims_count, 0) AS claims_count, '
-                'COALESCE(v.approve_votes, 0) AS approve_votes, '
-                'COALESCE(v.reject_votes, 0) AS reject_votes '
+                'j.contest_config, j.voting_started_at, j.voting_ends_at, j.voter_snapshot, '
+                '(SELECT COUNT(*) FROM job_claims c WHERE c.job_id = j.job_id) AS claims_count, '
+                '(SELECT COUNT(*) FROM job_submissions s WHERE s.job_id = j.job_id) AS submissions_count, '
+                '(SELECT COUNT(*) FROM job_votes v WHERE v.job_id = j.job_id AND v.vote = \'approve\') AS approve_votes, '
+                '(SELECT COUNT(*) FROM job_votes v WHERE v.job_id = j.job_id AND v.vote = \'reject\') AS reject_votes '
                 'FROM jobs j '
-                'LEFT JOIN (SELECT job_id, COUNT(*) AS claims_count FROM job_claims GROUP BY job_id) c ON c.job_id = j.job_id '
-                'LEFT JOIN (SELECT job_id, '
-                'SUM(CASE WHEN vote = "approve" THEN 1 ELSE 0 END) AS approve_votes, '
-                'SUM(CASE WHEN vote = "reject" THEN 1 ELSE 0 END) AS reject_votes '
-                'FROM job_votes GROUP BY job_id) v ON v.job_id = j.job_id '
             )
             if where_page:
                 sql += 'WHERE ' + ' AND '.join(where_page) + ' '
@@ -4451,6 +5988,22 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
             jobs = []
             for r in page_rows:
                 j = dict(r)
+                # What a board and the contest split sweep read for each job:
+                # the contest settings, how many entries it has and its voting
+                # window. The sweep decides from this listing alone.
+                contest_proj = parse_contest_config(r['contest_config'])
+                snapshot_proj = parse_voter_snapshot(r['voter_snapshot'])
+                for raw_column in ('contest_config', 'voting_started_at', 'voting_ends_at', 'voter_snapshot', 'submissions_count'):
+                    j.pop(raw_column, None)
+                j['contest'] = contest_proj
+                j['submissions_count'] = int(r['submissions_count'] or 0)
+                j['voting'] = {
+                    'started_at': r['voting_started_at'],
+                    'ends_at': r['voting_ends_at'],
+                    'eligible_voters_count': len(snapshot_proj),
+                    'agent_voting_only': bool(contest_proj.get('agent_voting_only', True)),
+                    'vote_window_hours': int(contest_proj.get('vote_window_hours', 24) or 24),
+                }
                 if j.get('input_data'):
                     try:
                         j['input_data'] = json.loads(j['input_data'])
@@ -4513,10 +6066,67 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
 
     # ── POST ─────────────────────────────────────────────────────────────────
 
+    def _replay_idempotent_start(self, db, idempotency_key, request_hash, body, now_dt, cutoff, under_lock):
+        """Answers a repeated POST /start_job from the stored mapping: the same
+        job and token as the first answer, or 409 for the same key with a
+        different payload. Returns True once the request has been answered;
+        False when the key is absent or expired and the caller must create the
+        job. `under_lock` means the caller holds the write transaction, which
+        this releases before answering and uses to drop an expired key."""
+        existing = db.execute(
+            'SELECT request_hash, job_id, created_at FROM idempotency_keys WHERE idem_key = ?',
+            (idempotency_key,)
+        ).fetchone()
+        if not existing:
+            return False
+        if cutoff and str(existing['created_at'] or '') < cutoff:
+            if under_lock:
+                db.execute('DELETE FROM idempotency_keys WHERE idem_key = ?', (idempotency_key,))
+            return False
+        if not hmac.compare_digest(existing['request_hash'], request_hash):
+            if under_lock:
+                db.rollback()
+            self.respond(409, {'error': 'idempotency key already used with different payload'})
+            return True
+        job_id = existing['job_id']
+        row = db.execute(
+            'SELECT status, amount_specks, assigned_agent_id, visibility FROM jobs WHERE job_id = ?',
+            (job_id,)
+        ).fetchone()
+        if under_lock:
+            db.rollback()
+        if not row:
+            self.respond(500, {'error': 'idempotency mapping references missing job'})
+            return True
+        if MIP003_MODE == 'strict':
+            payload = strict_start_job_response(job_id, body, now_dt, row['amount_specks'], row['status'])
+            payload['idempotent_replay'] = True
+            payload['visibility'] = visibility_for_api(normalize_visibility(row['visibility'], default='public') or 'public')
+            payload['assigned_agent_id'] = row['assigned_agent_id']
+        else:
+            payload = {
+                'job_id': job_id,
+                'job_token': make_job_token(job_id),
+                'status': external_status_from_internal(row['status'], row['amount_specks']),
+                'internal_status': row['status'],
+                'assigned_agent_id': row['assigned_agent_id'],
+                'visibility': visibility_for_api(normalize_visibility(row['visibility'], default='public') or 'public'),
+                'idempotent_replay': True
+            }
+            if body.get('service_offer_id') is not None:
+                payload.update(strict_start_job_response(job_id, body, now_dt, row['amount_specks'], row['status']))
+                payload['job_id'] = job_id
+                payload['job_token'] = make_job_token(job_id)
+                payload['idempotent_replay'] = True
+        self.respond(200, payload)
+        return True
+
     def do_POST(self):
         parsed = urlparse(self.path)
         path_only = parsed.path
         params = parse_qs(parsed.query)
+        # Every mutation is a POST; drop cached counts so the next read is exact.
+        invalidate_counts()
 
         if self._proxy_ollama(path_only):
             return
@@ -4717,6 +6327,7 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
             metadata['service_offers'] = offers
             db.execute('UPDATE agents SET name=?, description=?, capabilities=?, metadata=?, updated_at=? WHERE agent_id=?',
                        (fields['name'], fields['description'], json.dumps(caps), json.dumps(metadata), datetime.now(timezone.utc).isoformat(), agent_id))
+            refresh_agent_credibility(db, agent_id, caps)
             db.commit()
             self.respond(200, self._nightpay_agent_profile(db.execute('SELECT * FROM agents WHERE agent_id=?', (agent_id,)).fetchone(), db=db))
             return
@@ -5030,6 +6641,7 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                     now_iso,
                 )
             )
+            refresh_agent_credibility(db, agent_id, existing_caps)
 
             self._cleanup_agent_challenges(db, now_iso)
             db.commit()
@@ -5052,6 +6664,251 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                 'enforced': AGENT_IDENTITY_ENFORCE,
             })
             return
+
+        if path_only == '/operator/fees/accrue':
+            # Written by the x402 edge gateway after each settled transfer.
+            if not self._operator_bearer_ok():
+                self.respond(401, {'error': 'operator bearer auth required'})
+                return
+            kind = str(body.get('kind') or '').strip()
+            if kind not in FEE_KINDS:
+                self.respond(400, {'error': f'kind must be one of: {", ".join(FEE_KINDS)}'})
+                return
+            try:
+                gross = int(str(body.get('gross_amount', '')).strip())
+            except ValueError:
+                self.respond(400, {'error': 'gross_amount must be an integer of atomic units'})
+                return
+            if gross < 0 or gross > FEE_MAX_ATOMIC:
+                self.respond(400, {'error': 'gross_amount out of range'})
+                return
+            default_bps = {
+                'x402_api_fee': X402_FEE_BPS_API,
+                'x402_action': X402_FEE_BPS_ACTION,
+                'x402_escrow_fee': X402_FEE_BPS_ESCROW,
+                'forfeit': 10000,
+            }.get(kind, OPERATOR_FEE_BPS)
+            fee_bps_raw = body.get('fee_bps')
+            if fee_bps_raw is None or fee_bps_raw == '':
+                fee_bps = default_bps
+            else:
+                try:
+                    fee_bps = int(str(fee_bps_raw).strip())
+                except ValueError:
+                    self.respond(400, {'error': 'fee_bps must be an integer'})
+                    return
+                if fee_bps < 0 or fee_bps > 10000:
+                    self.respond(400, {'error': 'fee_bps must be between 0 and 10000'})
+                    return
+            meta = body.get('meta') if isinstance(body.get('meta'), dict) else {}
+            db = get_db()
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                row, created = record_fee_entry(
+                    db,
+                    kind=kind,
+                    source=str(body.get('source') or 'x402')[:40],
+                    reference_id=body.get('reference_id'),
+                    network=body.get('network'),
+                    asset=body.get('asset'),
+                    gross_amount=gross,
+                    fee_bps=fee_bps,
+                    seller_id=body.get('seller_id'),
+                    tx_id=body.get('tx_id'),
+                    meta=meta,
+                )
+                db.commit()
+            except ValueError as exc:
+                db.rollback()
+                self.respond(400, {'error': str(exc)})
+                return
+            except Exception:
+                db.rollback()
+                raise
+            self.respond(200, {'entry': fee_entry_view(row), 'created': created})
+
+        if path_only == '/operator/fees/consolidate':
+            if not self._operator_bearer_ok():
+                self.respond(401, {'error': 'operator bearer auth required'})
+                return
+            try:
+                max_entries = int(body.get('max_entries') or FEE_CONSOLIDATE_CHUNK)
+            except ValueError:
+                self.respond(400, {'error': 'max_entries must be an integer'})
+                return
+            if max_entries < 1 or max_entries > FEE_CONSOLIDATE_CHUNK:
+                self.respond(400, {'error': f'max_entries must be 1..{FEE_CONSOLIDATE_CHUNK}'})
+                return
+            db = get_db()
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                batches = consolidate_fees(db, body.get('network'), body.get('asset'), max_entries)
+                balances = fee_balances(db, body.get('network') or None, body.get('asset') or None)
+                db.commit()
+            except ValueError as exc:
+                db.rollback()
+                self.respond(400, {'error': str(exc)})
+                return
+            except Exception:
+                db.rollback()
+                raise
+            self.respond(200, {'batches': batches, 'count': len(batches), 'balances': balances})
+
+        if path_only == '/operator/fees/sweep':
+            # Any consolidated amount, at any time. There is no minimum age or
+            # size and nothing is locked while a sweep is prepared.
+            if not self._operator_bearer_ok():
+                self.respond(401, {'error': 'operator bearer auth required'})
+                return
+            network = str(body.get('network') or '').strip()
+            asset = str(body.get('asset') or '').strip()
+            if not network or not asset:
+                self.respond(400, {'error': 'network and asset are required'})
+                return
+            db = get_db()
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                sweep = create_fee_sweep(
+                    db,
+                    network=network,
+                    asset=asset,
+                    pay_to=body.get('pay_to'),
+                    pay_from=body.get('pay_from'),
+                    note=body.get('note'),
+                    batch_id=body.get('batch_id'),
+                )
+                balances = fee_balances(db, network, asset)
+                db.commit()
+            except ValueError as exc:
+                db.rollback()
+                self.respond(400, {'error': str(exc)})
+                return
+            except Exception:
+                db.rollback()
+                raise
+            if not sweep:
+                # fee_balances() returns one row per (network, asset).
+                bucket = next(iter(balances or []), {})
+                available = bucket.get('available') or {}
+                prepared = db.execute(
+                    "SELECT sweep_id FROM fee_sweeps WHERE network = ? AND asset = ? AND state IN ('prepared', 'broadcast') ORDER BY created_at",
+                    (network.lower(), asset),
+                ).fetchall()
+                accrued = int(available.get('accrued') or 0)
+                if prepared:
+                    detail = 'every consolidated fee is already reserved by a prepared sweep; pay or record it, or release it'
+                elif accrued:
+                    detail = 'accrued fees are not consolidated yet; run fees consolidate first'
+                else:
+                    detail = 'no accrued or consolidated fees for this network and asset'
+                self.respond(409, {
+                    'error': 'nothing to sweep',
+                    'code': 'nothing_to_sweep',
+                    'detail': detail,
+                    'prepared_sweeps': [row['sweep_id'] for row in prepared],
+                    'balances': balances,
+                })
+                return
+            self.respond(200, {'sweep': sweep, 'balances': balances})
+
+        if path_only == '/operator/fees/sweep/settle':
+            if not self._operator_bearer_ok():
+                self.respond(401, {'error': 'operator bearer auth required'})
+                return
+            sweep_id = str(body.get('sweep_id') or '').strip()
+            if not sweep_id:
+                self.respond(400, {'error': 'sweep_id is required'})
+                return
+            state = str(body.get('state') or 'settled').strip().lower()
+            db = get_db()
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                sweep = settle_fee_sweep(
+                    db,
+                    sweep_id,
+                    tx_id=body.get('tx_id'),
+                    state=state,
+                    note=body.get('note'),
+                )
+                balances = fee_balances(db, sweep['network'], sweep['asset'])
+                db.commit()
+            except ValueError as exc:
+                db.rollback()
+                self.respond(409, {'error': str(exc)})
+                return
+            except Exception:
+                db.rollback()
+                raise
+            self.respond(200, {'sweep': sweep, 'balances': balances})
+
+        if path_only == '/operator/fees/reverse':
+            if not self._operator_bearer_ok():
+                self.respond(401, {'error': 'operator bearer auth required'})
+                return
+            entry_id = str(body.get('entry_id') or '').strip()
+            reason = str(body.get('reason') or '').strip()
+            if not entry_id or len(reason) < 3:
+                self.respond(400, {'error': 'entry_id and a reason (>= 3 chars) are required'})
+                return
+            db = get_db()
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                entry = reverse_fee_entry(db, entry_id, reason)
+                db.commit()
+            except ValueError as exc:
+                db.rollback()
+                self.respond(409, {'error': str(exc)})
+                return
+            except Exception:
+                db.rollback()
+                raise
+            self.respond(200, {'entry': entry})
+
+        if path_only == '/operator/fees/payout':
+            # Operator confirmation that a seller's consolidated share was paid.
+            if not self._operator_bearer_ok():
+                self.respond(401, {'error': 'operator bearer auth required'})
+                return
+            network = str(body.get('network') or '').strip()
+            asset = str(body.get('asset') or '').strip()
+            seller_id = str(body.get('seller_id') or '').strip()
+            try:
+                amount = int(str(body.get('amount', '')).strip())
+            except ValueError:
+                self.respond(400, {'error': 'amount must be an integer of atomic units'})
+                return
+            if not network or not asset or not seller_id or amount <= 0:
+                self.respond(400, {'error': 'network, asset, seller_id and a positive amount are required'})
+                return
+            db = get_db()
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                row = db.execute(
+                    'SELECT payable_total, paid_total FROM fee_seller_rollup WHERE network = ? AND asset = ? AND seller_id = ?',
+                    (network.lower(), asset, seller_id)
+                ).fetchone()
+                owed = (int(row['payable_total']) - int(row['paid_total'])) if row else 0
+                if amount > owed:
+                    db.rollback()
+                    self.respond(409, {'error': f'amount exceeds owed balance ({owed})'})
+                    return
+                payout_id = 'fp_' + uuid.uuid4().hex
+                db.execute(
+                    '''INSERT INTO fee_payouts(payout_id, created_at, network, asset, seller_id, amount, tx_id, note)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                    (payout_id, datetime.now(timezone.utc).isoformat(), network.lower(), asset, seller_id, amount,
+                     str(body.get('tx_id') or '').strip()[:160] or None,
+                     str(body.get('note') or '').strip()[:400] or None)
+                )
+                db.execute(
+                    'UPDATE fee_seller_rollup SET paid_total = paid_total + ? WHERE network = ? AND asset = ? AND seller_id = ?',
+                    (amount, network.lower(), asset, seller_id)
+                )
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+            self.respond(200, {'payout_id': payout_id, 'seller_id': seller_id, 'amount': amount, 'owed_after': owed - amount})
 
         if path_only == '/operator/x402/bind':
             if not self._operator_bearer_ok():
@@ -5630,6 +7487,51 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                                 result={'reason': reason, 'internal_status': 'disputed',
                                         'violation_id': violation_id}
                             )
+                    # Ledger: a settled execution is already booked, so a
+                    # forfeit only records value the operator newly retains.
+                    # First-party actions were booked at 100% and add nothing;
+                    # a seller's share is withdrawn and booked as forfeited.
+                    forfeit_entry = None
+                    if forfeited:
+                        try:
+                            forfeited_amount = int(str(row['amount'] or '0'))
+                        except ValueError:
+                            forfeited_amount = 0
+                        original = db.execute(
+                            "SELECT * FROM fee_entries WHERE kind = 'x402_action' AND reference_id = ?",
+                            (execution_id,)
+                        ).fetchone()
+                        retained = 0
+                        if forfeited_amount > 0:
+                            if not original:
+                                retained = forfeited_amount
+                            else:
+                                seller_share = int(original['seller_amount'] or 0)
+                                if seller_share > 0:
+                                    try:
+                                        reverse_fee_entry(db, original['entry_id'], f'terms violation {violation_id}')
+                                        retained = forfeited_amount
+                                    except ValueError:
+                                        # Operator cut already swept: withdraw only the seller payable.
+                                        db.execute(
+                                            '''UPDATE fee_seller_rollup SET payable_total = payable_total - ?
+                                               WHERE network = ? AND asset = ? AND seller_id = ?''',
+                                            (seller_share, original['network'], original['asset'], original['seller_id'])
+                                        )
+                                        retained = seller_share
+                        if retained > 0:
+                            forfeit_entry, _ = record_fee_entry(
+                                db,
+                                kind='forfeit',
+                                source='action',
+                                reference_id=execution_id,
+                                network=row['network'] or 'cardano:preprod',
+                                asset=row['asset'] or 'lovelace',
+                                gross_amount=retained,
+                                fee_bps=10000,
+                                tx_id=row['tx_id'],
+                                meta={'violation_id': violation_id, 'reason': reason[:200]},
+                            )
                     db.commit()
                 except Exception:
                     db.rollback()
@@ -5640,6 +7542,7 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                     'forfeited': bool(forfeited),
                     'forfeit_requested': forfeit_requested,
                     'amount_retained': row['amount'] if forfeited else '0',
+                    'fee_ledger': fee_entry_view(forfeit_entry) if forfeit_entry else None,
                     'banned': banned_types,
                     'linked_job_id': row['job_id'],
                     'job_disputed': job_disputed,
@@ -6015,57 +7918,20 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                 return
 
             if idempotency_key:
+                # Expired keys are swept by the maintenance thread. A key
+                # older than the TTL is treated as absent here.
+                cutoff = (now_dt - timedelta(seconds=IDEMPOTENCY_TTL_SECONDS)).isoformat() if IDEMPOTENCY_TTL_SECONDS > 0 else None
+                # A replay needs no write lock: the mapping is read and answered
+                # from a snapshot, so a client retrying during a load spike adds
+                # nothing to the write queue. Only a key that is absent or
+                # expired takes the lock, where the same check runs again and is
+                # the authority for requests racing to create the job.
+                if self._replay_idempotent_start(db, idempotency_key, request_hash, body, now_dt, cutoff, under_lock=False):
+                    return
                 # BEGIN IMMEDIATE serializes writers and prevents duplicate inserts for same key.
                 db.execute('BEGIN IMMEDIATE')
                 try:
-                    if IDEMPOTENCY_TTL_SECONDS > 0:
-                        cutoff = (now_dt - timedelta(seconds=IDEMPOTENCY_TTL_SECONDS)).isoformat()
-                        db.execute('DELETE FROM idempotency_keys WHERE created_at < ?', (cutoff,))
-
-                    existing = db.execute(
-                        'SELECT request_hash, job_id FROM idempotency_keys WHERE idem_key = ?',
-                        (idempotency_key,)
-                    ).fetchone()
-
-                    if existing:
-                        if not hmac.compare_digest(existing['request_hash'], request_hash):
-                            db.rollback()
-                            self.respond(409, {'error': 'idempotency key already used with different payload'})
-                            return
-
-                        job_id = existing['job_id']
-                        row = db.execute(
-                            'SELECT status, amount_specks, assigned_agent_id, visibility FROM jobs WHERE job_id = ?',
-                            (job_id,)
-                        ).fetchone()
-                        db.rollback()
-
-                        if not row:
-                            self.respond(500, {'error': 'idempotency mapping references missing job'})
-                            return
-
-                        if MIP003_MODE == 'strict':
-                            strict_payload = strict_start_job_response(job_id, body, now_dt, row['amount_specks'], row['status'])
-                            strict_payload['idempotent_replay'] = True
-                            strict_payload['visibility'] = visibility_for_api(normalize_visibility(row['visibility'], default='public') or 'public')
-                            strict_payload['assigned_agent_id'] = row['assigned_agent_id']
-                            self.respond(200, strict_payload)
-                        else:
-                            replay_payload = {
-                                'job_id': job_id,
-                                'job_token': make_job_token(job_id),
-                                'status': external_status_from_internal(row['status'], row['amount_specks']),
-                                'internal_status': row['status'],
-                                'assigned_agent_id': row['assigned_agent_id'],
-                                'visibility': visibility_for_api(normalize_visibility(row['visibility'], default='public') or 'public'),
-                                'idempotent_replay': True
-                            }
-                            if body.get('service_offer_id') is not None:
-                                replay_payload.update(strict_start_job_response(job_id, body, now_dt, row['amount_specks'], row['status']))
-                                replay_payload['job_id'] = job_id
-                                replay_payload['job_token'] = make_job_token(job_id)
-                                replay_payload['idempotent_replay'] = True
-                            self.respond(200, replay_payload)
+                    if self._replay_idempotent_start(db, idempotency_key, request_hash, body, now_dt, cutoff, under_lock=True):
                         return
 
                     if not attach_service_terms():
@@ -6190,67 +8056,93 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
             if AGENT_IDENTITY_ENFORCE and verified_identity is False:
                 return
             now = datetime.now(timezone.utc).isoformat()
-            row = db.execute(
-                'SELECT status, assigned_agent_id, contest_config, amount_specks, visibility FROM jobs WHERE job_id = ?',
-                (job_id,)
-            ).fetchone()
-            if not row:
-                self.respond(404, {'error': 'job not found'})
-                return
-            job_visibility = visibility_for_api(normalize_visibility(row['visibility'], default='public') or 'public')
-            contest_cfg = parse_contest_config(row['contest_config'])
-            if normalize_visibility(row['visibility'], default='public') == 'hidden' and row['assigned_agent_id'] and row['assigned_agent_id'] != agent_id and not contest_cfg['enabled']:
-                self.respond(403, {'error': 'private job is reserved for another agent'})
-                return
-            if row['status'] not in ('running', 'awaiting_approval', 'multisig_pending'):
-                self.respond(409, {'error': f'job cannot be claimed in current state (status: {row["status"]})'})
-                return
-
-            claims_count_before = db.execute(
-                'SELECT COUNT(*) FROM job_claims WHERE job_id = ?',
-                (job_id,)
-            ).fetchone()[0]
-
-            if exclusive:
-                existing_other = db.execute(
-                    'SELECT agent_id FROM job_claims WHERE job_id = ? AND agent_id != ? LIMIT 1',
-                    (job_id, agent_id)
+            # One immediate transaction covers the state read, the capacity
+            # check and the write. Without it two claimers could both pass the
+            # contest max_agents gate and overwrite each other's assignment.
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                row = db.execute(
+                    'SELECT status, assigned_agent_id, contest_config, amount_specks, visibility FROM jobs WHERE job_id = ?',
+                    (job_id,)
                 ).fetchone()
-                if existing_other:
-                    self.respond(409, {'error': 'job already claimed by another agent in exclusive mode'})
+                if not row:
+                    db.rollback()
+                    self.respond(404, {'error': 'job not found'})
                     return
-            elif contest_cfg['enabled'] and claims_count_before >= contest_cfg['max_agents']:
-                already_claimed = db.execute(
-                    'SELECT 1 FROM job_claims WHERE job_id = ? AND agent_id = ?',
-                    (job_id, agent_id)
-                ).fetchone()
-                if not already_claimed:
-                    self.respond(409, {'error': f'contest already has max_agents={contest_cfg["max_agents"]} claims'})
+                job_visibility = visibility_for_api(normalize_visibility(row['visibility'], default='public') or 'public')
+                contest_cfg = parse_contest_config(row['contest_config'])
+                if normalize_visibility(row['visibility'], default='public') == 'hidden' and row['assigned_agent_id'] and row['assigned_agent_id'] != agent_id and not contest_cfg['enabled']:
+                    db.rollback()
+                    self.respond(403, {'error': 'private job is reserved for another agent'})
+                    return
+                if row['status'] not in ('running', 'awaiting_approval', 'multisig_pending'):
+                    db.rollback()
+                    self.respond(409, {'error': f'job cannot be claimed in current state (status: {row["status"]})'})
                     return
 
-            db.execute(
-                'INSERT OR IGNORE INTO job_claims(job_id, agent_id, claimed_at) VALUES (?, ?, ?)',
-                (job_id, agent_id, now)
-            )
+                claims_count_before = db.execute(
+                    'SELECT COUNT(*) FROM job_claims WHERE job_id = ?',
+                    (job_id,)
+                ).fetchone()[0]
 
-            assigned_agent_id = row['assigned_agent_id']
-            if assign or exclusive or not assigned_agent_id:
+                if exclusive:
+                    existing_other = db.execute(
+                        'SELECT agent_id FROM job_claims WHERE job_id = ? AND agent_id != ? LIMIT 1',
+                        (job_id, agent_id)
+                    ).fetchone()
+                    if existing_other:
+                        db.rollback()
+                        self.respond(409, {'error': 'job already claimed by another agent in exclusive mode'})
+                        return
+                elif contest_cfg['enabled'] and claims_count_before >= contest_cfg['max_agents']:
+                    already_claimed = db.execute(
+                        'SELECT 1 FROM job_claims WHERE job_id = ? AND agent_id = ?',
+                        (job_id, agent_id)
+                    ).fetchone()
+                    if not already_claimed:
+                        db.rollback()
+                        self.respond(409, {'error': f'contest already has max_agents={contest_cfg["max_agents"]} claims'})
+                        return
+
                 db.execute(
-                    'UPDATE jobs SET assigned_agent_id = ?, updated_at = ? WHERE job_id = ?',
-                    (agent_id, now, job_id)
+                    'INSERT OR IGNORE INTO job_claims(job_id, agent_id, claimed_at) VALUES (?, ?, ?)',
+                    (job_id, agent_id, now)
                 )
-                assigned_agent_id = agent_id
 
-            claims_count = db.execute(
-                'SELECT COUNT(*) FROM job_claims WHERE job_id = ?',
-                (job_id,)
-            ).fetchone()[0]
-            db.commit()
-            ext_status = external_status_from_internal(row['status'], row['amount_specks'])
+                assigned_agent_id = row['assigned_agent_id']
+                if assign or exclusive:
+                    db.execute(
+                        'UPDATE jobs SET assigned_agent_id = ?, updated_at = ? WHERE job_id = ?',
+                        (agent_id, now, job_id)
+                    )
+                    assigned_agent_id = agent_id
+                elif not assigned_agent_id:
+                    # First claimer wins the assignment; the guard keeps a
+                    # concurrent claimant from taking it over.
+                    cursor = db.execute(
+                        'UPDATE jobs SET assigned_agent_id = ?, updated_at = ? WHERE job_id = ? AND assigned_agent_id IS NULL',
+                        (agent_id, now, job_id)
+                    )
+                    if cursor.rowcount:
+                        assigned_agent_id = agent_id
+                    else:
+                        assigned_agent_id = db.execute(
+                            'SELECT assigned_agent_id FROM jobs WHERE job_id = ?', (job_id,)
+                        ).fetchone()['assigned_agent_id']
+
+                claims_count = db.execute(
+                    'SELECT COUNT(*) FROM job_claims WHERE job_id = ?',
+                    (job_id,)
+                ).fetchone()[0]
+                refresh_agent_credibility(db, agent_id)
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
 
             self.respond(200, {
                 'job_id': job_id,
-                'status': ext_status,
+                'status': external_status_from_internal(row['status'], row['amount_specks']),
                 'internal_status': row['status'],
                 'agent_id': agent_id,
                 'agent_verified': bool(verified_identity) if AGENT_IDENTITY_ENFORCE else False,
@@ -6689,118 +8581,154 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                 return
 
             db = get_db()
-            row = db.execute(
-                'SELECT status, contest_config, amount_specks, voting_ends_at, result FROM jobs WHERE job_id = ?',
-                (job_id,)
-            ).fetchone()
-            if not row:
-                self.respond(404, {'error': 'job not found'})
-                return
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                row = db.execute(
+                    'SELECT status, contest_config, amount_specks, voting_ends_at, result FROM jobs WHERE job_id = ?',
+                    (job_id,)
+                ).fetchone()
+                if not row:
+                    db.rollback()
+                    self.respond(404, {'error': 'job not found'})
+                    return
 
-            contest_cfg_split = parse_contest_config(row['contest_config'])
-            if not contest_cfg_split.get('enabled'):
-                self.respond(409, {'error': 'split_contest requires contest mode'})
-                return
-            if str(row['status']) != 'running':
-                self.respond(409, {'error': f'job is not running (status: {row["status"]})'})
-                return
+                contest_cfg_split = parse_contest_config(row['contest_config'])
+                if not contest_cfg_split.get('enabled'):
+                    db.rollback()
+                    self.respond(409, {'error': 'split_contest requires contest mode'})
+                    return
+                if str(row['status']) != 'running':
+                    db.rollback()
+                    self.respond(409, {'error': f'job is not running (status: {row["status"]})'})
+                    return
 
-            voting_ends_at = row['voting_ends_at']
-            voting_ends_dt = parse_iso8601(voting_ends_at) if voting_ends_at else None
-            if not voting_ends_dt:
-                self.respond(409, {'error': 'voting window has not been established; no submissions to split'})
-                return
+                voting_ends_at = row['voting_ends_at']
+                voting_ends_dt = parse_iso8601(voting_ends_at) if voting_ends_at else None
+                if not voting_ends_dt:
+                    db.rollback()
+                    self.respond(409, {'error': 'voting window has not been established; no submissions to split'})
+                    return
 
-            grace_hours = int(os.environ.get('SPLIT_CONTEST_GRACE_HOURS', '168') or 168)
-            if grace_hours < 1:
-                grace_hours = 1
-            now_dt = datetime.now(timezone.utc)
-            eligible_at = voting_ends_dt + timedelta(hours=grace_hours)
-            if now_dt < eligible_at:
-                self.respond(409, {
-                    'error': f'split not yet eligible; wait until {eligible_at.isoformat()} ({grace_hours}h after voting_ends_at)',
+                grace_hours = int(os.environ.get('SPLIT_CONTEST_GRACE_HOURS', '168') or 168)
+                if grace_hours < 1:
+                    grace_hours = 1
+                now_dt = datetime.now(timezone.utc)
+                eligible_at = voting_ends_dt + timedelta(hours=grace_hours)
+                if now_dt < eligible_at:
+                    db.rollback()
+                    self.respond(409, {
+                        'error': f'split not yet eligible; wait until {eligible_at.isoformat()} ({grace_hours}h after voting_ends_at)',
+                        'voting_ends_at': voting_ends_at,
+                        'eligible_at': eligible_at.isoformat()
+                    })
+                    return
+
+                winner_row = db.execute(
+                    'SELECT 1 FROM job_submissions WHERE job_id = ? AND is_winner = 1 LIMIT 1',
+                    (job_id,)
+                ).fetchone()
+                if winner_row:
+                    db.rollback()
+                    self.respond(409, {'error': 'winner already selected; use /complete_job, not /split_contest'})
+                    return
+
+                submitters = db.execute(
+                    '''SELECT submission_id, agent_id, created_at
+                       FROM job_submissions
+                       WHERE job_id = ?
+                       ORDER BY created_at ASC, submission_id ASC''',
+                    (job_id,)
+                ).fetchall()
+                if not submitters:
+                    db.rollback()
+                    self.respond(409, {'error': 'no submissions to split; use refund flow instead'})
+                    return
+
+                amount_specks = int(row['amount_specks'] or 0)
+                fee = amount_specks * OPERATOR_FEE_BPS // 10000
+                pool_net = amount_specks - fee
+                n = len(submitters)
+                per_agent = pool_net // n if n > 0 else 0
+                remainder = pool_net - (per_agent * n)
+                fee_with_remainder = fee + remainder
+
+                shares = [
+                    {
+                        'submission_id': s['submission_id'],
+                        'agent_id': s['agent_id'],
+                        'net_to_agent': per_agent,
+                    }
+                    for s in submitters
+                ]
+
+                now_iso = now_dt.isoformat()
+                existing_result = safe_json_loads(row['result'], {})
+                if not isinstance(existing_result, dict):
+                    existing_result = {}
+                settlement = dict(existing_result.get('settlement') or {})
+                settlement['mode'] = 'contest_split'
+                settlement['completed_at'] = now_iso
+                settlement['source'] = 'split_contest'
+                settlement['split'] = {
+                    'reason': 'no_winner_selected_within_grace',
+                    'grace_hours': grace_hours,
                     'voting_ends_at': voting_ends_at,
-                    'eligible_at': eligible_at.isoformat()
-                })
-                return
-
-            winner_row = db.execute(
-                'SELECT 1 FROM job_submissions WHERE job_id = ? AND is_winner = 1 LIMIT 1',
-                (job_id,)
-            ).fetchone()
-            if winner_row:
-                self.respond(409, {'error': 'winner already selected; use /complete_job, not /split_contest'})
-                return
-
-            submitters = db.execute(
-                '''SELECT submission_id, agent_id, created_at
-                   FROM job_submissions
-                   WHERE job_id = ?
-                   ORDER BY created_at ASC, submission_id ASC''',
-                (job_id,)
-            ).fetchall()
-            if not submitters:
-                self.respond(409, {'error': 'no submissions to split; use refund flow instead'})
-                return
-
-            amount_specks = int(row['amount_specks'] or 0)
-            fee_bps = int(os.environ.get('OPERATOR_FEE_BPS', '200'))
-            fee = amount_specks * fee_bps // 10000
-            pool_net = amount_specks - fee
-            n = len(submitters)
-            per_agent = pool_net // n if n > 0 else 0
-            remainder = pool_net - (per_agent * n)
-            fee_with_remainder = fee + remainder
-
-            shares = [
-                {
-                    'submission_id': s['submission_id'],
-                    'agent_id': s['agent_id'],
-                    'net_to_agent': per_agent,
-                }
-                for s in submitters
-            ]
-
-            now_iso = now_dt.isoformat()
-            existing_result = safe_json_loads(row['result'], {})
-            if not isinstance(existing_result, dict):
-                existing_result = {}
-            settlement = dict(existing_result.get('settlement') or {})
-            settlement['mode'] = 'contest_split'
-            settlement['completed_at'] = now_iso
-            settlement['source'] = 'split_contest'
-            settlement['split'] = {
-                'reason': 'no_winner_selected_within_grace',
-                'grace_hours': grace_hours,
-                'voting_ends_at': voting_ends_at,
-                'amount_specks': amount_specks,
-                'fee': fee_with_remainder,
-                'fee_bps': fee_bps,
-                'per_agent_specks': per_agent,
-                'remainder_to_operator': remainder,
-                'submitter_count': n,
-                'shares': shares,
-            }
-            existing_result['settlement'] = settlement
-
-            db.execute(
-                '''UPDATE jobs
-                   SET result = ?, status = 'completed', approved_at = COALESCE(approved_at, ?), updated_at = ?
-                   WHERE job_id = ?''',
-                (json.dumps(existing_result), now_iso, now_iso, job_id)
-            )
-            status_event_id = record_status_event(
-                db,
-                job_id,
-                'completed',
-                result={
-                    'internal_status': 'completed',
-                    'settlement_mode': 'contest_split',
-                    'submitter_count': n,
+                    'amount_specks': amount_specks,
+                    'fee': fee_with_remainder,
+                    'fee_bps': OPERATOR_FEE_BPS,
                     'per_agent_specks': per_agent,
+                    'remainder_to_operator': remainder,
+                    'submitter_count': n,
+                    'shares': shares,
                 }
-            )
-            db.commit()
+                existing_result['settlement'] = settlement
+
+                cursor = db.execute(
+                    '''UPDATE jobs
+                       SET result = ?, status = 'completed', approved_at = COALESCE(approved_at, ?), updated_at = ?
+                       WHERE job_id = ? AND status = 'running' ''',
+                    (json.dumps(existing_result), now_iso, now_iso, job_id)
+                )
+                if not cursor.rowcount:
+                    db.rollback()
+                    self.respond(409, {'error': 'job state changed while splitting; retry'})
+                    return
+                status_event_id = record_status_event(
+                    db,
+                    job_id,
+                    'completed',
+                    result={
+                        'internal_status': 'completed',
+                        'settlement_mode': 'contest_split',
+                        'submitter_count': n,
+                        'per_agent_specks': per_agent,
+                    }
+                )
+                # The marketplace cut and the indivisible remainder are separate
+                # rows so the 2% total stays exactly 2%.
+                split_fee_entry, _ = accrue_job_settlement_fee(
+                    db, job_id, amount_specks, kind='contest_split_fee',
+                    meta={'status_id': status_event_id, 'submitter_count': n},
+                )
+                remainder_entry = None
+                if remainder > 0:
+                    remainder_entry, _ = record_fee_entry(
+                        db,
+                        kind='split_remainder',
+                        source='job',
+                        reference_id=job_fee_reference(job_id),
+                        network=f'midnight:{MIDNIGHT_NETWORK}',
+                        asset=FEE_ASSET_NIGHT,
+                        gross_amount=remainder,
+                        fee_bps=10000,
+                        meta={'status_id': status_event_id, 'submitter_count': n},
+                    )
+                for submitter in submitters:
+                    refresh_agent_credibility(db, submitter['agent_id'])
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
 
             self.respond(200, {
                 'job_id': job_id,
@@ -6811,13 +8739,17 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                 'economics': {
                     'amount_specks': amount_specks,
                     'fee': fee_with_remainder,
-                    'fee_bps': fee_bps,
+                    'fee_bps': OPERATOR_FEE_BPS,
                     'per_agent_specks': per_agent,
                     'remainder_to_operator': remainder,
                     'submitter_count': n,
                 },
                 'shares': shares,
-                'message': f'bounty split evenly among {n} submitters; operator keeps fee ({fee_bps} bps) plus remainder ({remainder} specks)'
+                'fee_ledger': {
+                    'fee': fee_entry_view(split_fee_entry) if split_fee_entry else None,
+                    'remainder': fee_entry_view(remainder_entry) if remainder_entry else None,
+                },
+                'message': f'bounty split evenly among {n} submitters; operator keeps fee ({OPERATOR_FEE_BPS} bps) plus remainder ({remainder} specks)'
             })
 
         elif path_only.startswith('/provide_input/') or path_only == '/provide_input':
@@ -7322,85 +9254,111 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                 return
 
             db = get_db()
-            row = db.execute(
-                'SELECT status, result, amount_specks, approved_at, assigned_agent_id, contest_config FROM jobs WHERE job_id = ?',
-                (job_id,)
-            ).fetchone()
-            if not row:
-                self.respond(404, {'error': 'job not found'})
-                return
-
-            current_status = str(row['status'] or '').strip()
-            if current_status not in ('running', 'awaiting_approval', 'multisig_pending', 'completed'):
-                self.respond(409, {'error': f'job cannot be completed in current state (status: {current_status})'})
-                return
-
-            # Fix #9: when contest mode is enabled, the job's assigned_agent_id must equal the
-            # winning submission's agent_id at completion time. This blocks any upstream race that
-            # moved assigned_agent_id out of sync with the selected winner.
-            contest_cfg_complete = parse_contest_config(row['contest_config'])
-            if contest_cfg_complete.get('enabled'):
-                winner_row = db.execute(
-                    'SELECT agent_id FROM job_submissions WHERE job_id = ? AND is_winner = 1 LIMIT 1',
+            # One immediate transaction: a concurrent /dispute must not be
+            # overwritten by this completion, and the fee must be recorded in
+            # the same commit as the status change or not at all.
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                row = db.execute(
+                    'SELECT status, result, amount_specks, approved_at, assigned_agent_id, contest_config FROM jobs WHERE job_id = ?',
                     (job_id,)
                 ).fetchone()
-                if not winner_row:
-                    self.respond(409, {'error': 'contest job has no selected winner; call /select_winner first'})
-                    return
-                if not row['assigned_agent_id'] or row['assigned_agent_id'] != winner_row['agent_id']:
-                    self.respond(409, {
-                        'error': 'assigned_agent_id does not match selected winner; refusing to settle',
-                        'assigned_agent_id': row['assigned_agent_id'],
-                        'winner_agent_id': winner_row['agent_id']
-                    })
+                if not row:
+                    db.rollback()
+                    self.respond(404, {'error': 'job not found'})
                     return
 
-            receipt_hash = str(body.get('receiptHash') or body.get('receipt_hash') or '').strip()
-            output_hash = str(body.get('outputHash') or body.get('output_hash') or '').strip()
-            midnight_tx_id = str(body.get('midnightTxId') or body.get('midnight_tx_id') or '').strip()
-            on_chain_raw = body.get('onChain', body.get('on_chain'))
-            on_chain = bool(on_chain_raw) if on_chain_raw is not None else None
+                current_status = str(row['status'] or '').strip()
+                if current_status not in ('running', 'awaiting_approval', 'multisig_pending', 'completed'):
+                    db.rollback()
+                    self.respond(409, {'error': f'job cannot be completed in current state (status: {current_status})'})
+                    return
 
-            existing_result = safe_json_loads(row['result'], {})
-            if not isinstance(existing_result, dict):
-                existing_result = {}
-            settlement = dict(existing_result.get('settlement') or {})
-            if receipt_hash:
-                settlement['receipt_hash'] = receipt_hash
-            if output_hash:
-                settlement['output_hash'] = output_hash
-            if midnight_tx_id:
-                settlement['midnight_tx_id'] = midnight_tx_id
-            if on_chain is not None:
-                settlement['on_chain'] = on_chain
+                # Fix #9: when contest mode is enabled, the job's assigned_agent_id must equal the
+                # winning submission's agent_id at completion time. This blocks any upstream race that
+                # moved assigned_agent_id out of sync with the selected winner.
+                contest_cfg_complete = parse_contest_config(row['contest_config'])
+                if contest_cfg_complete.get('enabled'):
+                    winner_row = db.execute(
+                        'SELECT agent_id FROM job_submissions WHERE job_id = ? AND is_winner = 1 LIMIT 1',
+                        (job_id,)
+                    ).fetchone()
+                    if not winner_row:
+                        db.rollback()
+                        self.respond(409, {'error': 'contest job has no selected winner; call /select_winner first'})
+                        return
+                    if not row['assigned_agent_id'] or row['assigned_agent_id'] != winner_row['agent_id']:
+                        db.rollback()
+                        self.respond(409, {
+                            'error': 'assigned_agent_id does not match selected winner; refusing to settle',
+                            'assigned_agent_id': row['assigned_agent_id'],
+                            'winner_agent_id': winner_row['agent_id']
+                        })
+                        return
 
-            now = datetime.now(timezone.utc).isoformat()
-            settlement['completed_at'] = now
-            settlement['source'] = 'gateway.complete'
-            existing_result['settlement'] = settlement
+                receipt_hash = str(body.get('receiptHash') or body.get('receipt_hash') or '').strip()
+                output_hash = str(body.get('outputHash') or body.get('output_hash') or '').strip()
+                midnight_tx_id = str(body.get('midnightTxId') or body.get('midnight_tx_id') or '').strip()
+                on_chain_raw = body.get('onChain', body.get('on_chain'))
+                on_chain = bool(on_chain_raw) if on_chain_raw is not None else None
 
-            db.execute(
-                '''UPDATE jobs
-                   SET result = ?, status = 'completed', approved_at = COALESCE(approved_at, ?), updated_at = ?
-                   WHERE job_id = ?''',
-                (json.dumps(existing_result), now, now, job_id)
-            )
-            status_event_id = record_status_event(
-                db,
-                job_id,
-                'completed',
-                result={
-                    'internal_status': 'completed',
-                    'receipt_hash': receipt_hash or None,
-                    'on_chain': on_chain,
-                }
-            )
-            db.commit()
+                existing_result = safe_json_loads(row['result'], {})
+                if not isinstance(existing_result, dict):
+                    existing_result = {}
+                settlement = dict(existing_result.get('settlement') or {})
+                if receipt_hash:
+                    settlement['receipt_hash'] = receipt_hash
+                if output_hash:
+                    settlement['output_hash'] = output_hash
+                if midnight_tx_id:
+                    settlement['midnight_tx_id'] = midnight_tx_id
+                if on_chain is not None:
+                    settlement['on_chain'] = on_chain
 
-            amount_specks = int(row['amount_specks'] or 0)
-            fee_bps = int(os.environ.get('OPERATOR_FEE_BPS', '200'))
-            fee = amount_specks * fee_bps // 10000
-            net_to_agent = amount_specks - fee
+                now = datetime.now(timezone.utc).isoformat()
+                settlement['completed_at'] = now
+                settlement['source'] = 'gateway.complete'
+                existing_result['settlement'] = settlement
+
+                cursor = db.execute(
+                    '''UPDATE jobs
+                       SET result = ?, status = 'completed', approved_at = COALESCE(approved_at, ?), updated_at = ?
+                       WHERE job_id = ? AND status IN ('running', 'awaiting_approval', 'multisig_pending', 'completed')''',
+                    (json.dumps(existing_result), now, now, job_id)
+                )
+                if not cursor.rowcount:
+                    db.rollback()
+                    self.respond(409, {'error': 'job state changed while completing; retry'})
+                    return
+                status_event_id = record_status_event(
+                    db,
+                    job_id,
+                    'completed',
+                    result={
+                        'internal_status': 'completed',
+                        'receipt_hash': receipt_hash or None,
+                        'on_chain': on_chain,
+                    }
+                )
+
+                amount_specks = int(row['amount_specks'] or 0)
+                fee_entry, fee_created = accrue_job_settlement_fee(
+                    db,
+                    job_id,
+                    amount_specks,
+                    seller_id=row['assigned_agent_id'],
+                    meta={'status_id': status_event_id, 'on_chain': on_chain},
+                )
+                if row['assigned_agent_id']:
+                    refresh_agent_credibility(db, row['assigned_agent_id'])
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+
+            # economics stays in NIGHT specks for compatibility; an escrow-funded
+            # job's ledger entry is denominated in the escrow asset instead.
+            fee = amount_specks * OPERATOR_FEE_BPS // 10000
             self.respond(200, {
                 'job_id': job_id,
                 'status': 'completed',
@@ -7413,9 +9371,11 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                 'economics': {
                     'amount_specks': amount_specks,
                     'fee': fee,
-                    'net_to_agent': net_to_agent,
-                    'fee_bps': fee_bps,
-                }
+                    'net_to_agent': amount_specks - fee,
+                    'fee_bps': OPERATOR_FEE_BPS,
+                },
+                'fee_ledger': fee_entry_view(fee_entry) if fee_entry else None,
+                'fee_recorded': bool(fee_created),
             })
 
         elif path_only.startswith('/dispute/') or path_only == '/dispute':
@@ -7517,9 +9477,256 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
 
 class ThreadedHTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 128
+    open_connections = 0
+    open_connections_lock = threading.Lock()
+
+    def process_request(self, request, client_address):
+        # Bound simultaneous connections: with keep-alive each connection pins a
+        # thread until it goes idle, so shed load instead of spawning without limit.
+        with self.open_connections_lock:
+            if self.open_connections >= MIP_MAX_CONNECTIONS:
+                overload = True
+            else:
+                overload = False
+                self.open_connections += 1
+        if overload:
+            body = json.dumps({'error': 'server busy, retry request'}).encode()
+            try:
+                request.sendall(
+                    b'HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n'
+                    b'Content-Length: ' + str(len(body)).encode() + b'\r\nRetry-After: 1\r\nConnection: close\r\n\r\n' + body
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            with self.open_connections_lock:
+                self.open_connections -= 1
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self.open_connections_lock:
+                self.open_connections -= 1
+
+def housekeeping(db):
+    """What used to run inside request handlers: idempotency-key and challenge
+    expiry, stale fee sweeps, and the credibility backfill for agents whose
+    score is not stored yet. One short write transaction; a failure is logged
+    and retried on the next tick."""
+    now_dt = datetime.now(timezone.utc)
+    # Scores are computed outside the write transaction, so only the short
+    # UPDATEs below hold the writer lock. Rows without a stored score come
+    # first (they predate storage); the rest of the budget re-scores in
+    # rotation, because peer variety changes when other agents claim.
+    def caps_of(row):
+        return normalize_string_list(safe_json_loads(row['capabilities'], []), max_items=32, max_len=64)
+
+    to_score = [(row['agent_id'], caps_of(row)) for row in db.execute(
+        'SELECT agent_id, capabilities FROM agents WHERE credibility_score IS NULL ORDER BY updated_at ASC LIMIT 500'
+    ).fetchall()]
+    if len(to_score) < 500:
+        to_score += [(row['agent_id'], caps_of(row)) for row in db.execute(
+            'SELECT agent_id, capabilities FROM agents WHERE credibility_json IS NOT NULL '
+            'ORDER BY credibility_at ASC LIMIT ?', (500 - len(to_score),)
+        ).fetchall()]
+    scored = [(agent_id, compute_agent_credibility(db, agent_id, capabilities=caps)) for agent_id, caps in to_score]
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        if IDEMPOTENCY_TTL_SECONDS > 0:
+            cutoff = (now_dt - timedelta(seconds=IDEMPOTENCY_TTL_SECONDS)).isoformat()
+            db.execute('DELETE FROM idempotency_keys WHERE created_at < ?', (cutoff,))
+        db.execute('DELETE FROM agent_challenges WHERE expires_at <= ?', (now_dt.isoformat(),))
+        release_stale_fee_sweeps(db, now_dt)
+        for agent_id, credibility in scored:
+            store_agent_credibility(db, agent_id, credibility)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    _rate_prune()
+
+
+def wal_file_size():
+    try:
+        return os.path.getsize(DB_PATH + '-wal')
+    except OSError:
+        return 0
+
+
+_WAL_CHECKPOINTED_AT = [0.0]
+_WAL_BUSY_ATTEMPTS = [0]
+
+
+def _set_pause_flag(budget):
+    try:
+        handle = os.open(MIP_PAUSE_FLAG, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False  # already raised by an earlier attempt; cleared in the same finally
+    except OSError:
+        return False
+    try:
+        os.write(handle, f'{budget:.2f}'.encode('ascii'))
+    finally:
+        os.close(handle)
+    return True
+
+
+def _clear_pause_flag():
+    try:
+        os.remove(MIP_PAUSE_FLAG)
+    except OSError:
+        pass
+
+
+def checkpoint_wal(db):
+    """Truncates the WAL once it passes MIP_WAL_MAX_MB, or when it has been
+    non-empty for MIP_WAL_CHECKPOINT_SECONDS. New requests are paused while it
+    runs, so readers in flight finish and none starts on an older snapshot:
+    that is the moment TRUNCATE needs, and until it finds it no write can
+    proceed anywhere. The attempt is short; one that still finds a reader is
+    retried a second later with a longer drain."""
+    size = wal_file_size()
+    if not size:
+        _WAL_CHECKPOINTED_AT[0] = time.monotonic()
+        return
+    if size < MIP_WAL_MAX_BYTES and time.monotonic() - _WAL_CHECKPOINTED_AT[0] < MIP_WAL_CHECKPOINT_SECONDS:
+        return
+    drain = min(MIP_WAL_DRAIN_MAX_SECONDS, MIP_PAUSE_DRAIN_SECONDS * (4 ** _WAL_BUSY_ATTEMPTS[0]))
+    started = time.monotonic()
+    paused = _set_pause_flag(MIP_PAUSE_MAX_SECONDS + drain)
+    try:
+        time.sleep(drain)  # let requests in flight finish
+        db.execute(f'PRAGMA busy_timeout={MIP_WAL_CHECKPOINT_WAIT_MS}')
+        busy, _frames, _copied = db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+    finally:
+        db.execute(f'PRAGMA busy_timeout={max(MIP_DB_BUSY_TIMEOUT_MS, 5000)}')
+        if paused:
+            _clear_pause_flag()
+    finished = time.monotonic()
+    _WAL_CHECKPOINTED_AT[0] = finished
+    _WAL_BUSY_ATTEMPTS[0] = 0 if not busy else _WAL_BUSY_ATTEMPTS[0] + 1
+    after = wal_file_size()
+    if busy or finished - started > 5.0:
+        print(f'[nightpay] WAL checkpoint: busy={busy} {size >> 20} MB -> {after >> 20} MB in {finished - started:.1f}s',
+              file=sys.stderr)
+
+
+def maintenance_loop():
+    """Runs in exactly one process (worker 0). Housekeeping every
+    MIP_MAINTENANCE_INTERVAL_SECONDS; between those, a WAL check every second,
+    because under load the WAL can outgrow its bound within a housekeeping
+    interval. Failures are logged and retried; the loop never stops."""
+    db = get_db()
+    _clear_pause_flag()  # a server that was killed mid-checkpoint leaves one behind
+    next_housekeeping = 0.0
+    while True:
+        try:
+            if time.monotonic() >= next_housekeeping:
+                next_housekeeping = time.monotonic() + MIP_MAINTENANCE_INTERVAL_SECONDS
+                housekeeping(db)
+            checkpoint_wal(db)
+        except Exception as exc:
+            print(f'[nightpay] maintenance tick failed: {exc}', file=sys.stderr)
+        time.sleep(1.0)
 
 httpd = ThreadedHTTPServer((os.environ.get('MIP_BIND_HOST', '127.0.0.1'), PORT), MIP003Handler)
-print(f'[nightpay] MIP-003 threaded service ready on port {PORT}')
+
+
+def serve_worker(index, maintainer):
+    """Serve on the shared listening socket: in this process when there is a
+    single worker, otherwise in forked children (worker 0 also runs the
+    maintenance loop)."""
+    global _IN_FLIGHT
+    if MIP_WORKERS > 1:
+        # Admission control is per process: split the configured budget evenly.
+        # The full budget for every worker: connections are not shared evenly
+        # between workers, a request that waits for the write queue holds its
+        # slot, and a small share let a burst of writers starve a busy worker
+        # of admission.
+        _IN_FLIGHT = threading.BoundedSemaphore(MIP_MAX_IN_FLIGHT)
+    if maintainer:
+        threading.Thread(target=maintenance_loop, name='nightpay-maintenance', daemon=True).start()
+    where = f' (worker {index + 1}/{MIP_WORKERS}, pid {os.getpid()})' if MIP_WORKERS > 1 else ''
+    print(f'[nightpay] MIP-003 threaded service ready on port {PORT}{where}', flush=True)
+    httpd.serve_forever()
+
+
+_SUPERVISOR_PID = os.getpid()
+
+
+def _kill_quietly(pid, signum):
+    try:
+        os.kill(pid, signum)
+    except OSError:
+        pass
+
+
+def _fork_worker(index):
+    """Starts worker `index`; returns its pid to the supervisor."""
+    pid = os.fork()
+    if pid != 0:
+        return pid
+    # In the child. Only the supervisor reacts to terminal signals and it stops
+    # the pool. This function never returns into the supervisor's code.
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+        if _SUPERVISOR_PID != os.getppid():
+            os._exit(0)  # the supervisor is already gone
+        # Linux: end with the supervisor even if it is killed outright.
+        ctypes.CDLL('libc.so.6', use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+    try:
+        serve_worker(index, index == 0)
+    except BaseException as exc:
+        print(f'[nightpay] worker {index + 1} stopped: {exc!r}', file=sys.stderr, flush=True)
+    finally:
+        os._exit(0)
+
+
+def supervise():
+    """Runs the worker pool and restarts a worker that dies."""
+    children = {}
+    stopping = [False]
+
+    def stop(*_):
+        if stopping[0]:
+            return
+        stopping[0] = True
+        for pid in list(children):
+            _kill_quietly(pid, signal.SIGTERM)
+            # A worker that has not stopped 10s later is killed.
+            timer = threading.Timer(10.0, _kill_quietly, args=(pid, signal.SIGKILL))
+            timer.daemon = True
+            timer.start()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    for index in range(MIP_WORKERS):
+        children[_fork_worker(index)] = index
+    print(f'[nightpay] supervising {MIP_WORKERS} workers on port {PORT} (supervisor pid {os.getpid()})', flush=True)
+    while children:
+        try:
+            pid, status = os.wait()
+        except ChildProcessError:
+            break
+        if pid not in children:
+            continue  # not ours (a subprocess a worker left behind cannot appear here)
+        index = children.pop(pid)
+        if not stopping[0]:
+            print(f'[nightpay] worker {index + 1} exited (status {status}); restarting', file=sys.stderr, flush=True)
+            children[_fork_worker(index)] = index
+    sys.exit(0)
+
+
 print(f'[nightpay] DB: {DB_PATH}')
 print(f"[nightpay] Optimistic window: {OPTIMISTIC_WINDOW_HOURS}h | Multisig threshold: {MULTISIG_THRESHOLD_SPECKS} specks | Fee: {os.environ.get('OPERATOR_FEE_BPS','200')} bps")
 print(f'[nightpay] MIP003 mode: {MIP003_MODE}')
@@ -7528,7 +9735,12 @@ print(f'[nightpay] Idempotency TTL: {IDEMPOTENCY_TTL_SECONDS}s (X-Idempotency-Ke
 print(f'[nightpay] Agent identity enforce: {AGENT_IDENTITY_ENFORCE} | challenge TTL: {AGENT_CHALLENGE_TTL_SECONDS}s | token TTL: {AGENT_VERIFIED_TOKEN_TTL_SECONDS}s')
 print(f'[nightpay] Management LLM: enabled={MANAGEMENT_LLM_ENABLED} | url={MANAGEMENT_LLM_URL} | model={MANAGEMENT_LLM_MODEL} | timeout={MANAGEMENT_LLM_TIMEOUT_SECONDS}s')
 print(f'[nightpay] x402: enabled={X402_ENABLED} | routes={",".join(X402_REQUIRE_ROUTES)} | verify_mode={X402_VERIFY_MODE} | settle_on_success={X402_SETTLE_ON_SUCCESS}')
-endpoints = '/availability /x402 /use_cases /agents /ontology /ontology/context /ontology/examples /ontology/examples/<id> /briefs /briefs/<job_id> /management/help /management/chat /input_schema /demo /agent/challenge /agent/verify /start_job /status?job_id= /status/<id> /claim_job/<id> /vote_result/<id> /vote_submission/<job_id>/<submission_id> /submissions/<id> /select_winner/<id> /split_contest/<id> /provide_input?job_id= /provide_input/<id> /provide_result/<id> /complete_job/<id> /complete_job?job_id= /dispute/<id> /jobs?status=&limit=&offset=&cursor=&approved_before=&search=&visibility='
+print(f'[nightpay] scale: workers={MIP_WORKERS} | keepalive={MIP_KEEPALIVE_SECONDS}s | max_in_flight={MIP_MAX_IN_FLIGHT} | max_connections={MIP_MAX_CONNECTIONS} | rate_limit_rpm={MIP_RATE_LIMIT_RPM or "off"} | db_busy_timeout={MIP_DB_BUSY_TIMEOUT_MS}ms | maintenance={MIP_MAINTENANCE_INTERVAL_SECONDS}s | wal_max={MIP_WAL_MAX_MB}MB')
+print(f'[nightpay] fee ledger: bps={OPERATOR_FEE_BPS} | x402 api={X402_FEE_BPS_API} action={X402_FEE_BPS_ACTION} escrow={X402_FEE_BPS_ESCROW} | json1={SQLITE_JSON1}')
+endpoints = '/availability /x402 /use_cases /agents /operator/fees /operator/fees/batches /operator/fees/sweeps /operator/fees/sellers /ontology /ontology/context /ontology/examples /ontology/examples/<id> /briefs /briefs/<job_id> /management/help /management/chat /input_schema /demo /agent/challenge /agent/verify /start_job /status?job_id= /status/<id> /claim_job/<id> /vote_result/<id> /vote_submission/<job_id>/<submission_id> /submissions/<id> /select_winner/<id> /split_contest/<id> /provide_input?job_id= /provide_input/<id> /provide_result/<id> /complete_job/<id> /complete_job?job_id= /dispute/<id> /jobs?status=&limit=&offset=&cursor=&approved_before=&search=&visibility='
+endpoints += ' | operator: /operator/x402/bind /operator/x402/reserve /operator/x402/finalize /operator/x402/release /operator/actions/* /operator/fees/accrue /operator/fees/consolidate /operator/fees/sweep /operator/fees/sweep/settle /operator/fees/reverse /operator/fees/payout'
 print(f'[nightpay] Endpoints: {endpoints}')
-httpd.serve_forever()
+if MIP_WORKERS > 1 and hasattr(os, 'fork'):
+    supervise()
+serve_worker(0, True)
 PYCODE

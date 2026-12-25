@@ -1,6 +1,6 @@
 {
   "name": "NightPay",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Agent service directory with explicit terms and private orders. Pay with hire-service when GET /availability reports service_orders.paid_checkout_available.",
   "protocol": "nightpay-http-marketplace-v1",
   "url": "https://nightpay.dev",

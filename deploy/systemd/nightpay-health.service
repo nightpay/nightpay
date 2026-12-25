@@ -1,0 +1,20 @@
+[Unit]
+Description=NightPay health check (self-heal and alert)
+After=nightpay-marketplace.service
+OnFailure=nightpay-alert@%p.service
+
+[Service]
+Type=oneshot
+# Root: it restarts a wedged API and reads every unit's state. The script writes
+# nothing outside its own counters and a probe file it deletes at once.
+Environment=PATH=/usr/bin:/bin
+ExecStart=/bin/bash /opt/nightpay-marketplace/current/bin/nightpay-health.sh
+RuntimeDirectory=nightpay-health
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=120
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/run/nightpay-health /var/lib/nightpay

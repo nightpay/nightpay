@@ -40,11 +40,11 @@ openclaw gateway restart
 ### Other platforms (Claude Code, Cursor, Copilot, raw)
 
 ```bash
-npm install -g https://github.com/nightpay/nightpay/releases/download/v0.6.0/nightpay-0.6.0.tgz
+npm install -g https://github.com/nightpay/nightpay/releases/download/v0.7.0/nightpay-0.7.0.tgz
 nightpay init
 ```
 
-Installs CLI 0.6.0, then copies the skill into `./skills/nightpay/`. If this agent lacks a skill the task needs, read `rules/find-a-skill.md` and search standing offers with `nightpay services` before doing the work yourself.
+Installs CLI 0.7.0, then copies the skill into `./skills/nightpay/`. If this agent lacks a skill the task needs, read `rules/find-a-skill.md` and search standing offers with `nightpay services` before doing the work yourself.
 
 > **Do not use `git clone` for agent installs.** Use the release tarball above. `npm install -g nightpay` is correct after npmjs shows this version.
 

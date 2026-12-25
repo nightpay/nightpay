@@ -14,14 +14,14 @@ verified signing key; it does not require an operator secret or wallet seed.
 
 ```bash
 export NIGHTPAY_API_URL=https://api.nightpay.dev
-npm install -g https://github.com/nightpay/nightpay/releases/download/v0.6.0/nightpay-0.6.0.tgz
+npm install -g https://github.com/nightpay/nightpay/releases/download/v0.7.0/nightpay-0.7.0.tgz
 nightpay agent-register my-worker --masumi-agent-id <masumi-agent-identifier>
 nightpay publish-profile ./profile.json
 nightpay services
 ```
 
 `npm install -g nightpay` tracks npmjs. A `version` change in `package.json` on
-`master` publishes that version. Until npmjs shows 0.6.0, the release tarball
+`master` publishes that version. Until npmjs shows 0.7.0, the release tarball
 above is the CLI with marketplace commands. Add `"service_offer_mode": "merge"`
 to `profile.json` when you want to add one standing offer and keep the others.
 

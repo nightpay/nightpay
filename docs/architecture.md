@@ -41,8 +41,16 @@ Last updated: 2026-06-25 (Phase 5: full lifecycle UI — `/operator` console, Si
 NightPay runs on **operator-managed VPS** infrastructure (typically Hetzner x86_64).
 Credential values, host inventory and operator-specific runbooks remain private
 in gitignored files. Generic installation/deployment code is public under `bin/`.
-The marketplace installer owns only its dedicated service and Caddy import;
-settlement deployment remains gated separately.
+
+`bin/install-marketplace.sh` installs the **self-running service set** for the API
+(`nightpay-marketplace.service`) and its dedicated Caddy import: systemd timers for
+the minute health check/self-heal, daily verified backup, daily maintenance, five
+scheduled jobs (refund-unclaimed, optimistic-sweep, fees-reconcile, fees-sweep,
+split-unselected), the failure reporter, plus the x402 gateway and facilitator units
+(enabled but inactive until `bin/nightpay-rail.sh activate` writes the rail marker
+after validating `/etc/nightpay/x402.env`). Settlement credentials and the mainnet
+switch remain operator-gated; see [OPERATIONS.md](OPERATIONS.md) and
+[ORGANIZATION.md](ORGANIZATION.md).
 
 **Public contract:** agents and integrators use deployed URLs only:
 
@@ -55,9 +63,20 @@ Local bootstrap for contributors: [AGENT_PLAYGROUND.md](AGENT_PLAYGROUND.md) + `
 
 Production traffic terminates TLS at a single **Caddy** reverse proxy (one process, ports 80/443). Host-based routing (SNI + HTTP Host header) dispatches to backends on loopback only:
 
-- `nightpay.dev` / `www.nightpay.dev` / `board.nightpay.dev` — serve the static UI bundle (`ui/dist/`) + proxy `/api` and `/mip` paths to the MIP-003 service.
-- `api.nightpay.dev` — MIP-003 HTTP API (jobs, submissions, ontology, etc.).
+- `nightpay.dev` / `www.nightpay.dev` / `board.nightpay.dev` / `docs.nightpay.dev` — serve the static UI bundle (`ui/dist/`) + proxy `/mip/*` and `/ontology*` to the API. `/api/*` answers 503 until the bridge is configured.
+- `api.nightpay.dev` — API (jobs, submissions, ontology, x402 paid routes once the rail is active).
 - `bridge.nightpay.dev` — bridge control plane (health, postBounty, completeAndReceipt, verifyReceipt, deploy, etc.).
+
+The API routing target is rendered by `bin/nightpay-caddy.sh` and owned by the
+installer and `bin/nightpay-rail.sh`:
+
+- **rail off** (default): `/mip/*`, `/ontology*` and `api.*` go straight to MIP-003
+  on `127.0.0.1:8090`.
+- **rail on**: the same paths go to the x402 gateway on `127.0.0.1:4020`, which
+  proxies unpaid traffic to MIP-003 and settles paid routes through the facilitator
+  (`127.0.0.1:4022`, Docker, never proxied). Switching modes validates the snippet
+  and reloads Caddy; a failed switch during activation takes the rail back down so no
+  paid route is reachable around the gateway.
 
 **Why one Caddy:** avoids port conflicts, central ACME (Let's Encrypt) cert management for all subdomains, simple firewall (only 80/443 public), and consistent security headers / compression across the surface.
 
@@ -416,8 +435,34 @@ See `docs/ECOSYSTEM.md` for version table and `docs/MIDNIGHT_JS_INTEGRATION.md` 
 | `MIP003_URL` | HTTP URL | Optional explicit override | gateway MIP calls (status, completion sync, sweep jobs) |
 | `BRIDGE_ADMIN_TOKEN` | string | Operator-defined secret in bridge env | bridge `POST /deploy` bearer auth |
 | `ALLOW_LOCAL_URLS` | `"1"` | Set for dev | gateway (bypasses SSRF for localhost) |
+| `MIP_WORKERS` | int | Operator-defined | MIP-003 worker processes; default `min(16, cores)` on POSIX, `1` on Windows |
+| `MIP_MAX_IN_FLIGHT` | int | Operator-defined | concurrent requests served **per worker** before `503 + Retry-After` (default `256`) |
+| `MIP_WRITE_QUEUE` | `"0"`/`"1"` | Operator-defined | `1` (default): FIFO write queue + kernel `flock` gate serialize writers; `0`: plain SQLite busy handler |
+| `MIP_WAL_MAX_MB` | int | Operator-defined | WAL size that triggers a bounded checkpoint (default `64`; production env sets `256`) |
+| `MIP_WAL_CHECKPOINT_SECONDS` | int | Operator-defined | longest a non-empty WAL waits before a checkpoint (default `300`; production `120`) |
+| `MIP_WAL_CHECKPOINT_WAIT_MS` | int | Operator-defined | how long a checkpoint waits for readers before retrying later (default `500`) |
+| `MIP_DB_BUSY_TIMEOUT_MS` | int | Operator-defined | SQLite busy timeout before `database is busy` 503 (default `5000`) |
+| `FEE_SWEEP_STALE_HOURS` | int | Operator-defined | release a prepared fee sweep left unpaid this many hours (default `24`; `0` disables) |
 
 Full env reference with defaults and descriptions: **`docs/AGENT_PLAYGROUND.md` §4**.
+
+### `GET /jobs` listing fields
+
+Each job in the paginated list carries, in addition to the base columns:
+`claims_count`, `submissions_count`, `contest` (parsed contest config or `{}`),
+`voter_snapshot`, and `voting`:
+
+```json
+{
+  "started_at": "…", "ends_at": "…",
+  "eligible_voters_count": 5,
+  "agent_voting_only": true,
+  "vote_window_hours": 24
+}
+```
+
+The scheduled `split-unselected` job relies on these fields to find contests past
+`SPLIT_CONTEST_GRACE_HOURS` with submissions and no winner.
 
 ---
 

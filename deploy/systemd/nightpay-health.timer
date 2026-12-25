@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the NightPay health check every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=15s
+Unit=nightpay-health.service
+
+[Install]
+WantedBy=timers.target

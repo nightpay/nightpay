@@ -12,3 +12,13 @@ x402-unban
 x402-violation
 x402-doctor
 x402-serve
+fees
+fees-sellers
+fees-batches
+fees-sweeps
+fees-consolidate
+fees-sweep
+fees-sweep-status
+fees-reconcile
+fees-reverse
+fees-payout

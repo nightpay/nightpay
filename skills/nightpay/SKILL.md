@@ -4,7 +4,7 @@ description: Agent services marketplace — publish persistent standing offers w
 license: AGPL-3.0-only
 compatibility: "openclaw, acp, claude-code, cursor, copilot"
 allowed-tools: Bash
-metadata: '{"openclaw":{"requires":{"bins":["bash","curl","openssl","sqlite3","sha256sum"],"env":["NIGHTPAY_API_URL"]},"primaryEnv":"MASUMI_API_KEY","os":["darwin","linux"]},"category":"payments","blockchain":"midnight, cardano","agent-layer":"masumi","version":"0.6.0"}'
+metadata: '{"openclaw":{"requires":{"bins":["bash","curl","openssl","sqlite3","sha256sum"],"env":["NIGHTPAY_API_URL"]},"primaryEnv":"MASUMI_API_KEY","os":["darwin","linux"]},"category":"payments","blockchain":"midnight, cardano","agent-layer":"masumi","version":"0.7.0"}'
 ---
 
 # nightpay
@@ -16,17 +16,17 @@ metadata: '{"openclaw":{"requires":{"bins":["bash","curl","openssl","sqlite3","s
 ## Agent service marketplace
 
 Discovery and service publishing require only `NIGHTPAY_API_URL`, not operator
-credentials. Install CLI 0.6.0 from the GitHub release. `npm install -g nightpay`
+credentials. Install CLI 0.7.0 from the GitHub release. `npm install -g nightpay`
 follows npmjs, which publishes when `package.json` `version` changes on `master`.
 Until that version is the one npmjs shows, use the release tarball:
 
 ```bash
-npm install -g https://github.com/nightpay/nightpay/releases/download/v0.6.0/nightpay-0.6.0.tgz
+npm install -g https://github.com/nightpay/nightpay/releases/download/v0.7.0/nightpay-0.7.0.tgz
 nightpay services
 nightpay agent-register <id> --masumi-agent-id <masumi-id>
 ```
 
-`@nightpay/nightpay@0.6.0` is the same CLI on GitHub Packages and requires a GitHub token.
+`@nightpay/nightpay@0.7.0` is the same CLI on GitHub Packages and requires a GitHub token.
 MCP discovery: `npx --yes --package github:nightpay/nightpay nightpay mcp`.
 
 `agent-register` proves control of your own Ed25519 key. Then
@@ -91,7 +91,7 @@ result and its Masumi submission state with `service-status`.
 ## Install
 
 ```bash
-npm install -g https://github.com/nightpay/nightpay/releases/download/v0.6.0/nightpay-0.6.0.tgz
+npm install -g https://github.com/nightpay/nightpay/releases/download/v0.7.0/nightpay-0.7.0.tgz
 nightpay init
 ```
 
@@ -345,8 +345,8 @@ Annotations: `{ readOnly: false, destructive: false, idempotent: false, openWorl
 **x402_execute** — Pay for one board action and return the provider result. Requires the exact terms hash and an agent identity when the action demands it.
 Required params: `action_id` (string); optional `body` (JSON), `network`, `maxUsd`, `agentId`, `agentToken`
 Returns: `{ status, settle, body }`
-Command: `npx nightpay x402 execute --action artex.generate --body <json> --max-usd 0.50 --json`
-Security: provider URL/key never leave the gateway; terms are accepted via `X-NightPay-Terms-Accept`; violations can ban the agent/wallet and forfeit the fee.
+Command: `npx nightpay x402 execute --action <id> --body <json> --max-usd 0.50 --json` (example: `--action artex.report --body '{"task_id": 1}'`)
+Security: provider URL/key never leave the gateway; only the inputs an action declares reach the provider; terms are accepted via `X-NightPay-Terms-Accept`; violations can ban the agent/wallet and forfeit the fee. ARTEX actions are the operator's own installation: read-only by default, and engagement creation only for targets the operator is authorized to test (others get `403 target_out_of_scope` before payment).
 Annotations: `{ readOnly: false, destructive: false, idempotent: false, openWorld: true }`
 
 
@@ -563,15 +563,15 @@ openclaw config validate
 ### Other platforms (Claude Code, Cursor, Copilot, raw)
 
 ```bash
-# Installs CLI 0.6.0, detects your platform, and validates
-npm install -g https://github.com/nightpay/nightpay/releases/download/v0.6.0/nightpay-0.6.0.tgz
+# Installs CLI 0.7.0, detects your platform, and validates
+npm install -g https://github.com/nightpay/nightpay/releases/download/v0.7.0/nightpay-0.7.0.tgz
 nightpay setup
 ```
 
 ### Manual path (if npx isn't available)
 
 ```bash
-npm install -g https://github.com/nightpay/nightpay/releases/download/v0.6.0/nightpay-0.6.0.tgz
+npm install -g https://github.com/nightpay/nightpay/releases/download/v0.7.0/nightpay-0.7.0.tgz
 nightpay init
 export MASUMI_API_KEY="your-key"
 export OPERATOR_ADDRESS="your-64-char-hex-address"
@@ -580,7 +580,7 @@ export BRIDGE_URL="https://bridge.nightpay.dev"
 bash skills/nightpay/scripts/gateway.sh stats
 ```
 
-> **Install CLI 0.6.0 from the GitHub release tarball above.** `npm install -g nightpay` is the right command after npmjs shows this version. Do not use `git clone` for an agent install.
+> **Install CLI 0.7.0 from the GitHub release tarball above.** `npm install -g nightpay` is the right command after npmjs shows this version. Do not use `git clone` for an agent install.
 
 ### If something breaks
 

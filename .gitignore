@@ -106,6 +106,7 @@ MEMORY.md
 sample-agent/.env
 sample-agent/.state/
 !.agent-playground.env.example
+!sample-agent/.env.example
 
 # Local-only private automation/scripts (never publish)
 .private/

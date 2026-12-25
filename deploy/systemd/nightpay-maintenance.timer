@@ -1,0 +1,9 @@
+[Unit]
+Description=Run NightPay maintenance daily
+
+[Timer]
+OnCalendar=*-*-* 03:17:00
+Unit=nightpay-maintenance.service
+
+[Install]
+WantedBy=timers.target

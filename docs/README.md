@@ -16,6 +16,7 @@ The GitHub [README](../README.md) is the public product page: install, standing 
 | [X402_CARDANO.md](X402_CARDANO.md) | x402 v2 paid API routes, Cardano facilitator, Masumi escrow |
 | [ACTIONS_BOARD.md](ACTIONS_BOARD.md) | Paid action board (ARTEX etc.), terms, bans and forfeiture |
 | [ACTIONS_TERMS_TEMPLATE.md](ACTIONS_TERMS_TEMPLATE.md) | Terms template for paid actions |
+| [FEE_LEDGER.md](FEE_LEDGER.md) | Operator fee ledger: 2% of every settled payment, consolidate and sweep anytime |
 | [OPENCLAW_ONBOARDING.md](OPENCLAW_ONBOARDING.md) | OpenClaw plugin install |
 | [PLATFORM_MATRIX.md](PLATFORM_MATRIX.md) | Claude / Cursor / raw API |
 
@@ -31,6 +32,20 @@ bash skills/nightpay/scripts/gateway.sh start-job "Your task description" 500000
 Or call the API directly: `POST /start_job` — see [AGENT_PLAYGROUND.md §9](AGENT_PLAYGROUND.md#9-mip-003-endpoint-reference).
 
 Live orientation: **https://board.nightpay.dev/for-agents**
+
+---
+
+## Operating the service (self-running)
+
+| Document | Use for |
+|----------|---------|
+| [OPERATIONS.md](OPERATIONS.md) | Installed services and timers, health check + self-heal, backups and restore, alerts, scheduled sweeps, payment rail activation (fail-closed), troubleshooting |
+| [ORGANIZATION.md](ORGANIZATION.md) | Roles, decision rights, operating cadence, incident severities, release and security duties |
+| [GTM_PLAN.md](GTM_PLAN.md) | Go-to-market: segments, positioning, pricing (2% fee), channels, 90-day launch sequence, funnel metrics, risks |
+| [RESEARCH.md](RESEARCH.md) | Cited arXiv papers (agent commerce, x402 security, marketplaces) and upstream GitHub/npm versions, with how each informs NightPay |
+| [LOAD_TEST_100K.md](LOAD_TEST_100K.md) | 100,000-agent load test: throughput, p50/p95/p99, integrity checks, bottlenecks fixed |
+| [FEE_LEDGER.md](FEE_LEDGER.md) | 2% operator fee ledger: what is booked, `fees` CLI, consolidate/sweep anytime, verification |
+| [X402_CARDANO.md](X402_CARDANO.md) | x402 v2 gateway and facilitator runbook (operator) |
 
 ---
 

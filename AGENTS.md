@@ -173,7 +173,7 @@ API access fees use the `default` transfer; escrowed hires use the Masumi
 | Masumi examples | https://github.com/masumi-network/x402-cardano-examples | Masumi escrow patterns |
 
 **Key rules:**
-- SDK pins: `@x402/core`, `@x402/cardano`, `@x402/express` **2.34.0**; Node ≥ 22.
+- SDK pins: `@x402/core`, `@x402/cardano`, `@x402/express` **2.35.0**; Node ≥ 22 (the gateway refuses to start below 22 — Node 18 broke the escrow quote route).
 - Networks: `cardano:preprod` (tUSDM), `cardano:mainnet` (USDM), `lovelace` for ADA.
 - Amounts are atomic integer strings; USDM has 6 decimals.
 - `PAYMENT-REQUIRED`, `PAYMENT-SIGNATURE`, `PAYMENT-RESPONSE` are base64 JSON.
@@ -206,6 +206,61 @@ API access fees use the `default` transfer; escrowed hires use the Masumi
 
 ---
 
+## 6. Self-running service (systemd)
+
+The host service set is public: `bin/install-marketplace.sh`,
+`bin/install-nightpay-services.sh`, `bin/nightpay-{lib,backup,alert,health,scheduled,maintenance,caddy,rail}.sh`,
+`bin/deploy-marketplace.sh`, `deploy/systemd/*.service|*.timer`, documented in
+`docs/OPERATIONS.md` and `docs/ORGANIZATION.md`.
+
+**Rules before touching them:**
+- The payment rail is fail-closed: gateway and facilitator units are gated by
+  `ConditionPathExists=/etc/nightpay/x402-enabled`; only `bin/nightpay-rail.sh activate`
+  writes the marker, after validating `/etc/nightpay/x402.env` with the gateway's own
+  loader. Never create the marker by hand; never route API traffic around the gateway
+  while the rail is on. `cardano:mainnet` needs `NIGHTPAY_ALLOW_MAINNET=1` in
+  `x402.env` (explicit human decision) and `X402_OPERATOR_BYPASS` is refused on mainnet.
+- Paths a unit writes under `ReadWritePaths=` must exist or be created by systemd
+  (`StateDirectory=`, `RuntimeDirectory=` with `RuntimeDirectoryPreserve=yes` for
+  counters); a missing path makes the unit fail with 226/NAMESPACE before the script runs.
+- Any directory the script itself creates (`/var/lib/nightpay-backups`,
+  `/run/nightpay-health`) needs the matching `StateDirectory`/`RuntimeDirectory`.
+- Every unit has `OnFailure=nightpay-alert@%p.service`; the alert reporter redacts
+  bearer tokens, long hex strings and base64 blobs before posting. Never log secrets.
+- `nightpay-scheduled.sh` skips (exit 0) the job sweeps until `MASUMI_API_KEY`,
+  `OPERATOR_ADDRESS` and `RECEIPT_CONTRACT_ADDRESS` are configured; once configured a
+  failure must exit non-zero and alert. The fee jobs always fail loudly if the operator
+  token is missing.
+- Backups archive `/etc/nightpay/*.env` (restore needs them): archive mode 600, and
+  off-site copies require an encrypted, access-controlled remote.
+- Validate with `bash test/ops-services.sh` (non-root: scripts + unit statics; root
+  under systemd: installs into a clean WSL/VM, exercises timers, self-heal, crash
+  restart and alert pipeline, then removes itself). Never run the root part on a host
+  with a NightPay install.
+
+---
+
+## 7. Fees, scale and validation
+
+- Operator fee is exactly 200 bps (2%) on every settled marketplace payment, booked
+  once per settled job/order/split in integer math (`gross * bps // 10000`); service
+  orders settled through Masumi escrow book `x402_escrow_fee` in the escrow's Cardano
+  asset. Never hard-code or print fee amounts from floats; the ledger is the truth
+  (`fees balance --verify` must show no drift).
+- MIP-003 scale: `MIP_WORKERS` default `min(16, cores)` on POSIX; `MIP_MAX_IN_FLIGHT`
+  is per worker; `MIP_WRITE_QUEUE=1` serializes writers FIFO with a kernel `flock`
+  gate; WAL checkpoints are bounded by `MIP_WAL_MAX_MB` / `MIP_WAL_CHECKPOINT_SECONDS`
+  / `MIP_WAL_CHECKPOINT_WAIT_MS`. Do not reintroduce unbounded `wal_checkpoint(TRUNCATE)`
+  in the maintenance loop or remove admission control.
+- Verification commands: `bash test/quality-gate.sh` (includes `python test/e2e-flows.py`
+  and `test/load-quick.sh`), `python test/load-100k.py` (full report:
+  `docs/LOAD_TEST_100K.md`), `bash test/ops-services.sh` (Linux), `npm --prefix x402 test`,
+  and `uvx --from 'git+https://github.com/agentskills/agentskills.git#subdirectory=skills-ref' skills-ref validate ./skills/nightpay`.
+- Do not edit the database by hand while services run; use the API, `gateway.sh`, or
+  `npx nightpay fees ...`.
+
+---
+
 ## Project Conventions
 
 **File ownership:**
@@ -213,6 +268,9 @@ API access fees use the `default` transfer; escrowed hires use the Masumi
 - `gateway.sh` — bounty lifecycle, main integration point between Masumi and Midnight
 - `mip003-server.sh` — MIP-003 HTTP server (Python inside bash), job lifecycle + idempotency + job-side x402 binding
 - `x402/` — x402 v2 Cardano edge gateway, client, facilitator helper, tests; see `docs/X402_CARDANO.md`
+- `deploy/systemd/` + `bin/nightpay-*.sh` — self-running service set (units, timers, health/self-heal, backup, alerts, scheduled sweeps, rail activation); see `docs/OPERATIONS.md`
+- `docs/OPERATIONS.md`, `docs/ORGANIZATION.md`, `docs/GTM_PLAN.md`, `docs/RESEARCH.md`, `docs/LOAD_TEST_100K.md` — public operating, organisation, go-to-market, research and load-test docs
+- `test/e2e-flows.py` — end-to-end flows against a real local stack; `test/load-100k.py` / `test/load-quick.sh` — 100k agent load harness; `test/ops-services.sh` — service-set test
 - `heartbeat.py` / `heartbeat.sh` — OpenClaw HEARTBEAT.md runner (`npx nightpay heartbeat`); update with `HEARTBEAT.md` when checks change
 - `bridge/src/` — TypeScript SDK integration, follows example-bboard patterns (not example-counter — we have witnesses)
 - `SKILL.md` — agent discovery, strict format rules (see OpenClaw section above)

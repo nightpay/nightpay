@@ -13,7 +13,7 @@ const PKG_ROOT = resolve(__dirname, "..");
 const SKILL_SRC = resolve(PKG_ROOT, "skills", "nightpay");
 const SDK_SRC = resolve(PKG_ROOT, "nightpay_sdk.py");
 const SETUP_SRC = resolve(PKG_ROOT, "scripts", "setup.sh");
-const COMMANDS = ["init", "add", "setup", "validate", "doctor", "heartbeat", "list", "help", "agent-register", "publish-profile", "services", "hire-service", "service-status", "mcp", "x402"];
+const COMMANDS = ["init", "add", "setup", "validate", "doctor", "heartbeat", "list", "help", "agent-register", "publish-profile", "services", "hire-service", "service-status", "mcp", "x402", "fees"];
 
 const command = process.argv[2] || "help";
 if (command === 'mcp') {
@@ -26,7 +26,7 @@ if (!COMMANDS.includes(command)) {
 }
 
 // ─── Version ─────────────────────────────────────────────────────────────────
-let VERSION = "0.6.0";
+let VERSION = "0.7.0";
 try {
   const pkg = JSON.parse(readFileSync(resolve(PKG_ROOT, "package.json"), "utf8"));
   VERSION = pkg.version || VERSION;
@@ -307,6 +307,8 @@ ${C.bold}COMMANDS${C.reset}
   npx nightpay ${C.cyan}x402 pay --url <url>${C.reset}    Pay and retry an x402-protected request
   npx nightpay ${C.cyan}x402 quote --url <url>${C.reset}  Inspect a 402 challenge without paying
   npx nightpay ${C.cyan}x402 doctor${C.reset} Check node, deps, facilitator, and gateway
+  npx nightpay ${C.cyan}fees balance${C.reset}   Operator fee ledger: 2% of every settled payment
+  npx nightpay ${C.cyan}fees sweep --network <id> --asset <id>${C.reset}  Consolidate and sweep fees anytime
   npx nightpay ${C.cyan}list${C.reset}        Show skill info
   npx nightpay ${C.cyan}help${C.reset}        This message
 
@@ -620,6 +622,7 @@ ${C.bold}nightpay x402${C.reset} — Cardano x402 v2 payments
   npx nightpay x402 quote --url <url>         Inspect the 402 challenge only
   npx nightpay x402 supported                 Query the gateway /x402/supported
   npx nightpay x402 doctor                    Check node, deps, facilitator, gateway
+  npx nightpay x402 fees balance               Operator fee ledger (same as: npx nightpay fees)
 `);
     return;
   }
@@ -631,6 +634,11 @@ ${C.bold}nightpay x402${C.reset} — Cardano x402 v2 payments
   if (!existsSync(depsPath) && !existsSync(rootDepsPath)) {
     console.error(`${FAIL} x402 dependencies missing — run: ${C.cyan}npm install${C.reset} (or npm --prefix x402 install for standalone dev)`);
     process.exit(1);
+  }
+
+  if (sub === "fees") {
+    await runFees(args.slice(1));
+    return;
   }
 
   if (sub === "serve" || sub === "pay" || sub === "quote" || sub === "actions" || sub === "execute") {
@@ -683,6 +691,23 @@ ${C.bold}nightpay x402${C.reset} — Cardano x402 v2 payments
 
   console.error(`Unknown x402 subcommand: ${sub}\nRun: npx nightpay x402 help`);
   process.exit(1);
+}
+
+// ─── Operator fee ledger ─────────────────────────────────────────────────────
+// The ledger itself lives in the MIP-003 server; this only forwards argv to the
+// x402 fee module, which talks to `/operator/fees/*` with the operator bearer.
+async function runFees(args) {
+  const dir = resolve(PKG_ROOT, "x402");
+  const feesPath = resolve(dir, "src", "fees.mjs");
+  if (!existsSync(feesPath)) {
+    console.error(`${FAIL} fee ledger module not found at ${feesPath} — reinstall nightpay`);
+    process.exit(1);
+  }
+  const result = spawnSync(process.execPath, [feesPath, ...args], {
+    stdio: "inherit",
+    env: process.env,
+  });
+  process.exit(result.status ?? 1);
 }
 
 // ─── Heartbeat (HEARTBEAT.md runner) ─────────────────────────────────────────
@@ -934,4 +959,6 @@ if (command === "init" || command === "add") {
   runHeartbeat();
 } else if (command === "x402") {
   await runX402(process.argv.slice(3));
+} else if (command === "fees") {
+  await runFees(process.argv.slice(3));
 }

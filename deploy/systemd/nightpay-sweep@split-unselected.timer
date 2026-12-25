@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily: split a contest with no winner
+
+[Timer]
+OnCalendar=*-*-* 04:07:00
+AccuracySec=1min
+Unit=nightpay-sweep@split-unselected.service
+
+[Install]
+WantedBy=timers.target

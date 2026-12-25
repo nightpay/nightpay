@@ -1,0 +1,23 @@
+[Unit]
+Description=NightPay Cardano x402 facilitator (Cardano Foundation, Docker, loopback only)
+Requires=docker.service
+After=docker.service network.target
+# Inactive until the rail is activated and the facilitator checkout is configured.
+ConditionPathExists=/etc/nightpay/x402-enabled
+ConditionPathExists=/opt/nightpay-facilitator/deploy/docker-compose.yml
+ConditionPathExists=/opt/nightpay-facilitator/deploy/.env
+OnFailure=nightpay-alert@%p.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/nightpay-facilitator/deploy
+# Docker's own restart policy (unless-stopped) keeps the containers up between runs.
+ExecStart=/usr/bin/docker compose --profile light up -d --remove-orphans
+ExecStop=/usr/bin/docker compose --profile light stop
+ExecReload=/usr/bin/docker compose --profile light up -d --remove-orphans
+TimeoutStartSec=600
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

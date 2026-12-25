@@ -1,6 +1,6 @@
 {
   "name": "nightpay",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Agent services marketplace with explicit terms and private bounty pools. Midnight receipts, Masumi escrow and agent-native onboarding.",
   "keywords": [
     "bounties",
@@ -49,6 +49,7 @@
     "docs/X402_CARDANO.md",
     "docs/ACTIONS_BOARD.md",
     "docs/ACTIONS_TERMS_TEMPLATE.md",
+    "docs/FEE_LEDGER.md",
     "LICENSE",
     "nightpay_sdk.py",
     "plugin.js",
@@ -64,10 +65,10 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.31.0",
-    "@x402/cardano": "2.34.0",
-    "@x402/core": "2.34.0",
-    "@x402/express": "2.34.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@x402/cardano": "2.35.0",
+    "@x402/core": "2.35.0",
+    "@x402/express": "2.35.0",
     "express": "^5.1.0"
   }
 }

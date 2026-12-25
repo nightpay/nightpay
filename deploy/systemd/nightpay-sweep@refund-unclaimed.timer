@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly: refund hires nobody claimed
+
+[Timer]
+OnCalendar=*-*-* *:07:00
+AccuracySec=1min
+RandomizedDelaySec=2min
+Unit=nightpay-sweep@refund-unclaimed.service
+
+[Install]
+WantedBy=timers.target

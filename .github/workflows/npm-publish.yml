@@ -92,6 +92,11 @@ jobs:
           npm --prefix x402 test
           bash test/x402-gate.sh
           bash test/action-governance.sh
+          bash test/fee-ledger.sh
+          bash test/fees-cli.sh
+          bash test/ops-services.sh
+          bash test/load-quick.sh
+          python test/e2e-flows.py
 
       - name: Pack release tarball
         if: startsWith(github.ref, 'refs/tags/') && inputs.verify_only != true

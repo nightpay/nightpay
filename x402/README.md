@@ -53,9 +53,12 @@ The escrow route is rewritten to `/start_job` upstream and marked with
 
 ## Paid action board
 
-`x402/actions.example.json` defines external actions (ARTEX is the sample
-provider). Copy it and `x402/terms/actions.example.md` into `~/.nightpay/`, set
-the provider env, then:
+`x402/actions.example.json` defines external actions against a provider's real
+API. The shipped example is ARTEX, an open-source penetration-testing framework:
+read-only requests (health, report, findings, coverage, egress) are listed by
+default, and starting an engagement stays hidden until the operator opts in
+and declares the targets that may be tested. Copy the catalog and its terms
+into `~/.nightpay/`, set the provider env, then:
 
 ```bash
 export X402_ACTIONS_ENABLED=1
@@ -65,8 +68,8 @@ export ARTEX_API_KEY="..."
 
 npx nightpay x402 serve
 npx nightpay x402 actions
-export NIGHTPAY_AGENT_TOKEN="npaid.artist.01...."
-npx nightpay x402 execute --action artex.generate --body '{"prompt":"neon city"}'
+export NIGHTPAY_AGENT_TOKEN="npaid.researcher.01...."
+npx nightpay x402 execute --action artex.report --body '{"task_id": 1}'
 ```
 
 Identity-gated actions require a verified `X-Agent-Token`; the agent id is
@@ -74,6 +77,11 @@ resolved from the token rather than trusted from a raw header.
 
 - `GET /actions`, `/actions/board`, `/actions/<id>`, `/actions/<id>/terms` are
   public.
+- An action declares its inputs (`params`, `body_fields`). Only declared inputs
+  reach the provider; a request that breaks the declaration is refused with
+  `400` before any `402`.
+- A `target_scope` fences offensive tooling to the operator's authorized
+  targets: anything else is `403 target_out_of_scope` before payment.
 - `POST /actions/<id>/execute` is x402-gated, requires the exact terms hash and
   an agent identity, and proxies to the fixed provider with server-held auth.
 - The payment signature is reserved in MIP before the provider call; replay is
@@ -81,9 +89,28 @@ resolved from the token rather than trusted from a raw header.
 - Provider `4xx/5xx` cancels settlement, so the client is not charged.
 - Operator violations can ban agent/public-key/wallet/payer hashes and mark the
   execution forfeited.
+- A settled payment is booked in the operator fee ledger; a third-party
+  `seller` keeps its declared share.
 - Keep the provider URL/key out of the client and public config.
 
 Full runbook: [`docs/ACTIONS_BOARD.md`](../docs/ACTIONS_BOARD.md).
+
+## Operator fee ledger
+
+Every settled payment books the operator's fee in one append-only ledger held
+by MIP-003: 2% (`OPERATOR_FEE_BPS=200`) of each settled job, with exact integer
+math. Fees consolidate and sweep on demand, with no minimum age or size.
+
+```bash
+npx nightpay fees balance --verify            # what is accrued, reserved, swept
+npx nightpay fees consolidate                 # fold accrued fees into batches
+npx nightpay fees sweep --network cardano:preprod --asset <asset> --execute
+```
+
+A sweep is paid through this gateway's ordinary x402 path (`POST /x402/sweep`)
+from the operator wallet to the treasury (`X402_TREASURY_ADDRESS_<NET>`), so it
+has the same verify/settle evidence as any other payment. Full runbook:
+[`docs/FEE_LEDGER.md`](../docs/FEE_LEDGER.md).
 
 ## Environment
 
@@ -114,6 +141,8 @@ Full runbook: [`docs/ACTIONS_BOARD.md`](../docs/ACTIONS_BOARD.md).
 | `X402_ACTIONS_JSON` | — | Inline catalog (tests/CI) |
 | `X402_ACTIONS_BAN_FAIL_MODE` | `closed` | Refuse actions when MIP governance is unreachable |
 | `ARTEX_BASE_URL` / `ARTEX_API_KEY` | — | Sample provider URL and server-held key |
+| `ARTEX_ALLOW_TASK_CREATE` / `ARTEX_ALLOWED_TARGETS` | — | Two-key opt-in for `artex.tasks.create`: hosts/IPs/CIDRs the operator is authorized to test |
+| `X402_TREASURY_ADDRESS_<NET>` | — | Destination of on-chain fee sweeps; without it sweeps cannot be prepared |
 
 The gateway refuses to start with `X402_ENABLED=1` if a selected network has no
 payTo/asset, the facilitator is unreachable, or Masumi is enabled without a

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { decodeCardanoTransaction } from "@x402/cardano";
 import { actionForPath } from "./actions.mjs";
 import { MipActionError, mipOperatorRequest } from "./mip-actions.mjs";
+import { isSweepPath } from "./sweeps.mjs";
 
 function sha256(value) {
   return createHash("sha256").update(value).digest("hex");
@@ -55,10 +56,13 @@ export function claimFromTransport(transportContext) {
  */
 export function jobPaymentClaimHook(config, catalog, deps = {}) {
   const mipOptions = { fetchImpl: deps.mipFetchImpl || fetch };
-  return async function onAfterVerify(context) {
-    const { adapter, req, pathname, method } = transportParts(context);
-    if (actionForPath(catalog, method, pathname)) return;
-    if (!req) return;
+    return async function onAfterVerify(context) {
+      const { adapter, req, pathname, method } = transportParts(context);
+      if (actionForPath(catalog, method, pathname)) return;
+      // An operator fee sweep is the operator moving its own money; it is not a
+      // client payment claim and must never be booked as revenue.
+      if (isSweepPath(method, pathname)) return;
+      if (!req) return;
     const rawSignature = String(
       adapter?.getHeader?.("payment-signature") ||
         adapter?.getHeader?.("x-payment") ||

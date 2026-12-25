@@ -3,6 +3,16 @@ import { createApp } from "./app.mjs";
 import { ConfigError, loadConfig, publicConfig } from "./config.mjs";
 
 async function main() {
+  const major = Number.parseInt(process.versions.node.split(".")[0], 10);
+  if (major < 22) {
+    // Below the engines range the rail misbehaves mid-request (escrow quotes answer
+    // 500 on Node 18); refuse to start instead.
+    console.error(
+      `[x402] Node.js ${process.versions.node} is not supported. The x402 rail needs Node.js 22 or newer.`,
+    );
+    process.exit(1);
+  }
+
   let config;
   try {
     config = loadConfig();

@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly: rebuild and verify the fee ledger
+
+[Timer]
+OnCalendar=*-*-* *:41:00
+AccuracySec=1min
+RandomizedDelaySec=2min
+Unit=nightpay-sweep@fees-reconcile.service
+
+[Install]
+WantedBy=timers.target
