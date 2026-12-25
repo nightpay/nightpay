@@ -200,7 +200,21 @@ class FeeLedgerTests(unittest.TestCase):
         self.assertEqual(sweep["state"], "prepared")
         self.assertEqual(sweep["amount"], before)
         self.assertEqual(sweep["entry_count"], batch["entry_count"])
-        self.assertEqual(data["balances"][0]["available"]["amount"], before)  # nothing locked
+        # A prepared sweep reserves its fees so the same money is never swept
+        # twice; the sweepable balance drops by exactly the reserved amount.
+        reserved = data["balances"][0]
+        self.assertEqual(reserved["available"]["amount"], 0)
+        self.assertEqual(reserved["available"]["reserved"], before)
+        self.assertEqual(reserved["prepared_sweeps"], 1)
+        status, again = self.request("POST", "/operator/fees/sweep", {"network": "midnight:preprod", "asset": "night"})
+        self.assertEqual(status, 409, again)
+        self.assertEqual(again["code"], "nothing_to_sweep")
+        self.assertEqual(again["prepared_sweeps"], [sweep["sweep_id"]])
+        self.assertIn("prepared sweep", again["detail"])
+        # Fees reserved by a prepared sweep cannot be reversed out from under it.
+        entry = self.sql("SELECT entry_id FROM fee_entries WHERE batch_id = ? LIMIT 1", (batch["batch_id"],))[0]
+        status, data = self.request("POST", "/operator/fees/reverse", {"entry_id": entry["entry_id"], "reason": "mid-sweep"})
+        self.assertEqual(status, 409, data)
 
         status, data = self.request("POST", "/operator/fees/sweep/settle", {"sweep_id": sweep["sweep_id"]})
         self.assertEqual(status, 409, data)  # a tx reference is required
@@ -212,6 +226,8 @@ class FeeLedgerTests(unittest.TestCase):
         self.assertEqual(data["sweep"]["state"], "settled")
         night = data["balances"][0]
         self.assertEqual(night["available"]["amount"], 0)
+        self.assertEqual(night["available"]["reserved"], 0)
+        self.assertEqual(night["prepared_sweeps"], 0)
         self.assertGreaterEqual(night["swept"], before)
         rows = self.sql("SELECT state, sweep_id FROM fee_entries WHERE batch_id = ?", (batch["batch_id"],))
         self.assertEqual({row["state"] for row in rows}, {"swept"})
@@ -219,6 +235,83 @@ class FeeLedgerTests(unittest.TestCase):
         # Already swept cannot be swept again.
         status, data = self.request("POST", "/operator/fees/sweep", {"network": "midnight:preprod", "asset": "night"})
         self.assertEqual(status, 409, data)
+        self.assertEqual(data["code"], "nothing_to_sweep")
+        self.assertEqual(data["prepared_sweeps"], [])
+
+    def test_04b_releasing_a_prepared_sweep_restores_the_balance(self):
+        self.assertEqual(self.complete(self.make_job(70000))[0], 200)
+        status, data = self.request("POST", "/operator/fees/consolidate", {})
+        amount = data["batches"][-1]["fee_total"]
+        status, data = self.request("POST", "/operator/fees/sweep", {"network": "midnight:preprod", "asset": "night"})
+        self.assertEqual(status, 200, data)
+        sweep_id = data["sweep"]["sweep_id"]
+        self.assertEqual(data["sweep"]["amount"], amount)
+        # Release: the sweep was never paid, so its fees become sweepable again.
+        status, data = self.request("POST", "/operator/fees/sweep/settle", {
+            "sweep_id": sweep_id, "state": "failed", "note": "never paid",
+        })
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["sweep"]["state"], "failed")
+        self.assertEqual(data["balances"][0]["available"]["amount"], amount)
+        self.assertEqual(data["balances"][0]["available"]["reserved"], 0)
+        # A released sweep cannot be recorded afterwards; sweep again instead.
+        status, data = self.request("POST", "/operator/fees/sweep/settle", {"sweep_id": sweep_id, "tx_id": "1" * 64})
+        self.assertEqual(status, 409, data)
+        status, data = self.request("POST", "/operator/fees/sweep", {"network": "midnight:preprod", "asset": "night"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["sweep"]["state"], "prepared")
+        self.assertEqual(data["sweep"]["amount"], amount)
+        self.assertNotEqual(data["sweep"]["sweep_id"], sweep_id)
+        status, data = self.request("GET", "/operator/fees?verify=1")
+        self.assertEqual(data["rollup_drift"], [])
+        status, data = self.request("POST", "/operator/fees/sweep/settle", {
+            "sweep_id": data and self.sql("SELECT sweep_id FROM fee_sweeps WHERE state = 'prepared'")[0]["sweep_id"],
+            "tx_id": "2" * 64,
+        })
+        self.assertEqual(status, 200, data)
+
+    def test_04c_unpaid_prepared_sweep_is_released_when_stale(self):
+        self.assertEqual(self.complete(self.make_job(80000))[0], 200)
+        self.request("POST", "/operator/fees/consolidate", {})
+        status, data = self.request("POST", "/operator/fees/sweep", {"network": "midnight:preprod", "asset": "night"})
+        self.assertEqual(status, 200, data)
+        sweep_id, amount = data["sweep"]["sweep_id"], data["sweep"]["amount"]
+        release = self.module["release_stale_fee_sweeps"]
+        db = sqlite3.connect(self.db_path)
+        db.row_factory = sqlite3.Row
+        self.addCleanup(db.close)
+        now = self.module["datetime"].now(self.module["timezone"].utc)
+        stale_hours = self.module["FEE_SWEEP_STALE_HOURS"]
+        # Fresh sweeps keep their reservation.
+        self.assertEqual(release(db, now), [])
+        db.commit()
+        self.assertEqual(self.balances()[NIGHT]["available"]["amount"], 0)
+        # Past FEE_SWEEP_STALE_HOURS the batches reopen.
+        later = now + self.module["timedelta"](hours=stale_hours + 1)
+        self.assertEqual(release(db, later), [sweep_id])
+        db.commit()
+        night = self.balances()[NIGHT]
+        self.assertEqual(night["available"]["amount"], amount)
+        self.assertEqual(night["available"]["reserved"], 0)
+        self.assertEqual(night["prepared_sweeps"], 0)
+        state, note = self.sql("SELECT state, note FROM fee_sweeps WHERE sweep_id = ?", (sweep_id,))[0].values()
+        self.assertEqual(state, "failed")
+        self.assertIn("released", note)
+        # Idempotent: the released sweep is not reported again.
+        self.assertEqual(release(db, later), [])
+        # 0 disables the automatic release.
+        self.module["FEE_SWEEP_STALE_HOURS"] = 0
+        try:
+            self.request("POST", "/operator/fees/sweep", {"network": "midnight:preprod", "asset": "night"})
+            self.assertEqual(release(db, later), [])
+            db.commit()
+            self.assertEqual(self.balances()[NIGHT]["prepared_sweeps"], 1)
+        finally:
+            self.module["FEE_SWEEP_STALE_HOURS"] = stale_hours
+        # Leave nothing prepared behind for the tests that follow.
+        status, data = self.request("GET", "/operator/fees/sweeps?state=prepared")
+        for sweep in data["sweeps"]:
+            self.request("POST", "/operator/fees/sweep/settle", {"sweep_id": sweep["sweep_id"], "tx_id": "3" * 64})
 
     def test_05_reverse_rules(self):
         status, data = self.complete(self.make_job(60000))

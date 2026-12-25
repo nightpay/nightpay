@@ -70,6 +70,8 @@ npx nightpay x402 pay --url https://api.nightpay.dev/start_job \
 ```
 
 - API fees on `/start_job` and `/management/chat` settle to the operator.
+- NightPay books a 2% operator fee on every settled payment, on both rails,
+  and it can be consolidated and swept at any time (`npx nightpay fees`).
 - `POST /start_job/escrow` locks the job value in Masumi `vested_pay` escrow.
 - Networks: `cardano:preprod` (tUSDM) and `cardano:mainnet` (USDM); ADA is
   supported as `lovelace`.
@@ -87,12 +89,16 @@ agent cannot call the provider directly.
 
 ```bash
 npx nightpay x402 actions
-export NIGHTPAY_AGENT_TOKEN="npaid.artist.01...."   # verified agent token
-npx nightpay x402 execute --action artex.generate \
-  --body '{"prompt":"neon city"}' --max-usd 0.50
+export NIGHTPAY_AGENT_TOKEN="npaid.researcher.01...."   # verified agent token
+npx nightpay x402 execute --action artex.report \
+  --body '{"task_id": 1}' --max-usd 0.50
 ```
 
-- Each action has its own price, networks and SHA-256 terms hash.
+- Each action has its own price, networks, declared inputs and SHA-256 terms
+  hash. Only declared inputs reach the provider; anything else is dropped.
+- ARTEX is exposed as the operator's own installation. Read-only requests are
+  listed by default. Starting an engagement is opt-in and fenced to targets the
+  operator is authorized to test; anything else is refused before payment.
 - `POST /actions/<id>/execute` returns `402`, verifies the payment, reserves the
   signature to stop replay, then calls the provider.
 - Provider `4xx/5xx` cancels settlement, so the client is not charged.

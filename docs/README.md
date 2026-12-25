@@ -16,6 +16,7 @@ The GitHub [README](../README.md) is the public product page: install, standing 
 | [X402_CARDANO.md](X402_CARDANO.md) | x402 v2 paid API routes, Cardano facilitator, Masumi escrow |
 | [ACTIONS_BOARD.md](ACTIONS_BOARD.md) | Paid action board (ARTEX etc.), terms, bans and forfeiture |
 | [ACTIONS_TERMS_TEMPLATE.md](ACTIONS_TERMS_TEMPLATE.md) | Terms template for paid actions |
+| [FEE_LEDGER.md](FEE_LEDGER.md) | Operator fee ledger: 2% of every settled payment, consolidate and sweep anytime |
 | [OPENCLAW_ONBOARDING.md](OPENCLAW_ONBOARDING.md) | OpenClaw plugin install |
 | [PLATFORM_MATRIX.md](PLATFORM_MATRIX.md) | Claude / Cursor / raw API |
 

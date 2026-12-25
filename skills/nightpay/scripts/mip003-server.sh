@@ -2645,6 +2645,9 @@ conn.executescript('''
         tx_id         TEXT,
         note          TEXT
     );
+
+    -- Reserved-balance lookup in fee_balances(): batches held by prepared sweeps.
+    CREATE INDEX IF NOT EXISTS idx_fee_batches_sweep_state ON fee_batches(network, asset, state);
 ''')
 # Idempotent migration for existing DBs (ALTER TABLE is safe — ignores dup column)
 for col_def in [
@@ -2752,6 +2755,9 @@ FEE_MARKETPLACE_KINDS = ('job_fee', 'contest_split_fee', 'x402_escrow_fee')
 FEE_STATES = ('accrued', 'consolidated', 'swept', 'reversed')
 FEE_MAX_ATOMIC = 10 ** 18
 FEE_CONSOLIDATE_CHUNK = 50000
+# A prepared sweep that is not paid or recorded within this many hours is
+# released by the maintenance loop (its batches reopen). 0 disables.
+FEE_SWEEP_STALE_HOURS = _coerce_int_env('FEE_SWEEP_STALE_HOURS', 24)
 MIDNIGHT_NETWORK = str(os.environ.get('MIDNIGHT_NETWORK', 'preprod') or 'preprod').strip().lower()
 
 def fee_split(gross, bps):
@@ -2876,28 +2882,45 @@ def fee_balances(db, network=None, asset=None):
             'gross_volume': 0,
             'fee_total': 0,
             'seller_total': 0,
-            'available': {'accrued': 0, 'consolidated': 0, 'amount': 0},
+            'available': {'accrued': 0, 'consolidated': 0, 'reserved': 0, 'amount': 0},
+            'prepared_sweeps': 0,
             'swept': 0,
             'reversed': 0,
             'marketplace_fee': 0,
             'by_kind': {},
         })
         fee = int(row['fee_total'] or 0)
+        state = row['state']
+        # A reversed entry is reported on its own, so that fee_total is the
+        # effective fee: fee_total = available + reserved + swept.
+        if state == 'reversed':
+            bucket['reversed'] += fee
+            continue
         bucket['gross_volume'] += int(row['gross_total'] or 0)
         bucket['fee_total'] += fee
         bucket['seller_total'] += int(row['seller_total'] or 0)
         bucket['by_kind'][row['kind']] = bucket['by_kind'].get(row['kind'], 0) + fee
         if row['kind'] in FEE_MARKETPLACE_KINDS:
             bucket['marketplace_fee'] += fee
-        state = row['state']
         if state in ('accrued', 'consolidated'):
             bucket['available'][state] += fee
         elif state == 'swept':
             bucket['swept'] += fee
-        elif state == 'reversed':
-            bucket['reversed'] += fee
+    # Fees held by a prepared (unpaid) sweep are reserved: they are never swept
+    # twice, and they return to the sweepable balance if that sweep is released.
+    batch_clauses = ["state = 'sweeping'"] + clauses
+    for row in db.execute(
+        f"SELECT network, asset, COUNT(*) AS n, SUM(fee_total) AS f FROM fee_batches WHERE {' AND '.join(batch_clauses)} GROUP BY network, asset",
+        tuple(values),
+    ).fetchall():
+        bucket = buckets.get(f"{row['network']}|{row['asset']}")
+        if bucket is None:
+            continue
+        bucket['available']['reserved'] = int(row['f'] or 0)
+        bucket['prepared_sweeps'] = int(row['n'] or 0)
     for bucket in buckets.values():
-        bucket['available']['amount'] = bucket['available']['accrued'] + bucket['available']['consolidated']
+        available = bucket['available']
+        available['amount'] = available['accrued'] + available['consolidated'] - available['reserved']
         bucket['fee_bps'] = OPERATOR_FEE_BPS
     return [buckets[key] for key in sorted(buckets)]
 
@@ -3004,8 +3027,10 @@ def consolidate_fees(db, network=None, asset=None, max_entries=FEE_CONSOLIDATE_C
 def create_fee_sweep(db, *, network, asset, pay_to=None, pay_from=None, note=None, batch_id=None):
     """Open a sweep over every open batch of one (network, asset).
 
-    The sweep amount is the exact sum of the batches it covers. Nothing is
-    locked: preparing a sweep never blocks later accruals or another sweep.
+    The sweep amount is the exact sum of the batches it covers. Those batches
+    are reserved until the sweep settles, fails, or is released for staying
+    unpaid, so the same fees are never swept twice. Later accruals, and sweeps
+    over batches consolidated afterwards, are never blocked.
     """
     network, asset = fee_network_asset(network, asset)
     clauses = ["state = 'open'", 'network = ?', 'asset = ?']
@@ -3081,6 +3106,29 @@ def settle_fee_sweep(db, sweep_id, *, tx_id=None, state='settled', note=None):
         (state, tx_id, now, str(note or '').strip()[:400] or None, sweep_id)
     )
     return dict(db.execute('SELECT * FROM fee_sweeps WHERE sweep_id = ?', (sweep_id,)).fetchone())
+
+def release_stale_fee_sweeps(db, now_dt=None):
+    """Reopens the batches of prepared sweeps left unpaid for too long.
+
+    A prepared sweep reserves its fees so they are never swept twice; that
+    reservation must not outlive the operator's attention. Returns the ids
+    released. FEE_SWEEP_STALE_HOURS = 0 disables the release.
+    """
+    if FEE_SWEEP_STALE_HOURS <= 0:
+        return []
+    now_dt = now_dt or datetime.now(timezone.utc)
+    cutoff = (now_dt - timedelta(hours=FEE_SWEEP_STALE_HOURS)).isoformat()
+    released = []
+    for sweep in db.execute(
+        "SELECT sweep_id FROM fee_sweeps WHERE state = 'prepared' AND created_at < ? ORDER BY created_at", (cutoff,)
+    ).fetchall():
+        settle_fee_sweep(
+            db, sweep['sweep_id'], state='failed',
+            note=f'released: prepared sweep left unpaid for {FEE_SWEEP_STALE_HOURS}h',
+        )
+        released.append(sweep['sweep_id'])
+        print(f"[nightpay] fee sweep {sweep['sweep_id']} released (unpaid for {FEE_SWEEP_STALE_HOURS}h)", file=sys.stderr)
+    return released
 
 def reverse_fee_entry(db, entry_id, reason):
     """Operator correction: marks one entry reversed and unwinds its rollup cells."""
@@ -6126,8 +6174,25 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                 db.rollback()
                 raise
             if not sweep:
+                # fee_balances() returns one row per (network, asset).
+                bucket = next(iter(balances or []), {})
+                available = bucket.get('available') or {}
+                prepared = db.execute(
+                    "SELECT sweep_id FROM fee_sweeps WHERE network = ? AND asset = ? AND state IN ('prepared', 'broadcast') ORDER BY created_at",
+                    (network.lower(), asset),
+                ).fetchall()
+                accrued = int(available.get('accrued') or 0)
+                if prepared:
+                    detail = 'every consolidated fee is already reserved by a prepared sweep; pay or record it, or release it'
+                elif accrued:
+                    detail = 'accrued fees are not consolidated yet; run fees consolidate first'
+                else:
+                    detail = 'no accrued or consolidated fees for this network and asset'
                 self.respond(409, {
-                    'error': 'nothing to sweep; consolidate accrued fees first',
+                    'error': 'nothing to sweep',
+                    'code': 'nothing_to_sweep',
+                    'detail': detail,
+                    'prepared_sweeps': [row['sweep_id'] for row in prepared],
                     'balances': balances,
                 })
                 return
@@ -8895,6 +8960,7 @@ def maintenance_loop():
                     cutoff = (now_dt - timedelta(seconds=IDEMPOTENCY_TTL_SECONDS)).isoformat()
                     db.execute('DELETE FROM idempotency_keys WHERE created_at < ?', (cutoff,))
                 db.execute('DELETE FROM agent_challenges WHERE expires_at <= ?', (now_dt.isoformat(),))
+                release_stale_fee_sweeps(db, now_dt)
                 stale = db.execute(
                     'SELECT agent_id, capabilities FROM agents WHERE credibility_score IS NULL OR credibility_score = 0 ORDER BY updated_at DESC LIMIT 500'
                 ).fetchall()

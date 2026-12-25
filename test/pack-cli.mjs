@@ -8,7 +8,7 @@ const packed = execFileSync('npm', ['pack', '--json', '--dry-run'], {
   maxBuffer: 32 * 1024 * 1024,
 });
 const files = JSON.parse(packed)[0].files.map((file) => file.path);
-for (const required of ['bin/cli.js', 'mcp/nightpay-mcp.mjs', 'skills/nightpay/SKILL.md', 'x402/src/client.mjs', 'x402/src/start.mjs', 'x402/actions.example.json', 'x402/terms/actions.example.md', 'docs/X402_CARDANO.md', 'docs/ACTIONS_BOARD.md', 'docs/ACTIONS_TERMS_TEMPLATE.md', 'package.json']) {
+for (const required of ['bin/cli.js', 'mcp/nightpay-mcp.mjs', 'skills/nightpay/SKILL.md', 'x402/src/client.mjs', 'x402/src/start.mjs', 'x402/actions.example.json', 'x402/terms/actions.example.md', 'x402/terms/artex.md', 'x402/src/fees.mjs', 'docs/X402_CARDANO.md', 'docs/FEE_LEDGER.md', 'docs/ACTIONS_BOARD.md', 'docs/ACTIONS_TERMS_TEMPLATE.md', 'package.json']) {
   assert.ok(files.includes(required), `npm package is missing ${required}`);
 }
 const cli = readFileSync(new URL('../bin/cli.js', import.meta.url), 'utf8');

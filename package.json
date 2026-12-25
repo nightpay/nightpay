@@ -49,6 +49,7 @@
     "docs/X402_CARDANO.md",
     "docs/ACTIONS_BOARD.md",
     "docs/ACTIONS_TERMS_TEMPLATE.md",
+    "docs/FEE_LEDGER.md",
     "LICENSE",
     "nightpay_sdk.py",
     "plugin.js",

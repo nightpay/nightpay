@@ -36,6 +36,19 @@
 #   refund-unclaimed  [--dry-run]             # auto-refund old jobs with zero claims
 #   split-unselected  [--dry-run]             # split contest bounty among submitters when no winner picked within grace window
 #   schedule          [pool_commitment|job_id|--all]  # list active deadlines/windows
+#   fees              [--network <id>] [--asset <id>] [--verify] [--detail]
+#                     # operator-only: fee ledger balances (2% of every settled payment)
+#   fees-sellers      [--network <id>] [--asset <id>]   # operator-only: seller payables
+#   fees-batches      [--network <id>] [--asset <id>]   # operator-only: consolidation batches
+#   fees-sweeps       [sweep_id]                        # operator-only: fee sweep history
+#   fees-consolidate  [--network <id>] [--asset <id>]   # operator-only: move accrued fees into batches
+#   fees-sweep        --network <id> --asset <id> [--to <treasury>] [--execute|--record <id> --tx <hash>]
+#                     # operator-only: consolidate and sweep fees on-chain anytime
+#   fees-sweep-status <sweep_id>                        # operator-only: sweep state
+#   fees-reconcile                                       # operator-only: rebuild ledger rows from settled payments
+#   fees-reverse      <entry_id> --reason "<why>"       # operator-only: reverse a ledger entry
+#   fees-payout       --network <id> --asset <id> --seller <id> --amount <atomic> [--tx <hash>]
+#                     # operator-only: record a seller payout
 
 set -euo pipefail
 
@@ -98,7 +111,7 @@ COMMAND=$(printf '%s' "$COMMAND" | tr '[:upper:]' '[:lower:]' | xargs)
 # on-chain contract env — agents can create job requests with NIGHTPAY_API_URL alone.
 # Single source of truth: skills/nightpay/config/mip-only-commands.txt (one per line).
 # The list below is a safe fallback if the shared file is absent during packaging.
-MIP_ONLY_COMMANDS=$(cat "${SKILL_ROOT:-$(dirname "$0")/../config}/mip-only-commands.txt" 2>/dev/null | tr -d '\r' | tr '\n' ' ' || echo "start-job agent-showcase schedule hire-direct x402-supported x402-quote x402-pay x402-actions x402-execute x402-ban x402-unban x402-violation x402-doctor x402-serve")
+MIP_ONLY_COMMANDS=$(cat "${SKILL_ROOT:-$(dirname "$0")/../config}/mip-only-commands.txt" 2>/dev/null | tr -d '\r' | tr '\n' ' ' || echo "start-job agent-showcase schedule hire-direct x402-supported x402-quote x402-pay x402-actions x402-execute x402-ban x402-unban x402-violation x402-doctor x402-serve fees fees-sellers fees-batches fees-sweeps fees-consolidate fees-sweep fees-sweep-status fees-reconcile fees-reverse fees-payout")
 
 require_masumi_env() {
   MASUMI_API_KEY="${MASUMI_API_KEY:?SECURITY: Set MASUMI_API_KEY}"
@@ -638,6 +651,86 @@ x402_operator_post() {
     -H "Content-Type: application/json" \
     -d "$payload"
   echo
+}
+
+# ─── Operator fee ledger ──────────────────────────────────────────────────────
+# The ledger lives in MIP-003 (/operator/fees/*) and is read with the operator
+# bearer. Read paths and ledger-only writes are plain curl so they work without
+# node; only the on-chain sweep and the reconcile pass-through use the x402
+# fee module.
+fees_curl() {
+  local method="$1" path="$2" payload="${3:-}"
+  : "${OPERATOR_SECRET_KEY:?SECURITY: Set OPERATOR_SECRET_KEY}"
+  local args=(-sS --max-time 30 -X "$method" -H "Authorization: Bearer ${OPERATOR_SECRET_KEY}"
+    -H "Accept: application/json" -w $'\n%{http_code}')
+  [[ -n "$payload" ]] && args+=(-H "Content-Type: application/json" -d "$payload")
+  local response http_code
+  response=$(curl "${args[@]}" "${MIP003_URL}${path}") || {
+    echo "ERROR: MIP-003 unreachable at ${MIP003_URL}${path}" >&2; return 1; }
+  http_code="${response##*$'\n'}"
+  response="${response%$'\n'*}"
+  printf '%s\n' "$response"
+  if [[ "$http_code" != "200" ]]; then
+    echo "ERROR: ${method} ${path} failed (HTTP ${http_code})" >&2
+    return 1
+  fi
+}
+
+# --key value (a bare --flag is sent as 1) -> query string
+fees_query() {
+  python3 - "$@" <<'PY'
+import sys, urllib.parse
+args = sys.argv[1:]
+pairs, i = [], 0
+while i < len(args):
+    if args[i].startswith('--'):
+        key = args[i][2:]
+        if i + 1 < len(args) and not args[i + 1].startswith('--'):
+            pairs.append((key, args[i + 1])); i += 2; continue
+        pairs.append((key, '1'))
+    i += 1
+print(urllib.parse.urlencode(pairs))
+PY
+}
+
+fees_get() {
+  local path="$1"; shift
+  local query
+  query=$(fees_query "$@")
+  fees_curl GET "${path}${query:+?${query}}"
+}
+
+# --key value (a bare --flag becomes true; integers stay integers) -> JSON object
+fees_json() {
+  python3 - "$@" <<'PY'
+import json, sys
+args = sys.argv[1:]
+out, i = {}, 0
+while i < len(args):
+    if args[i].startswith('--'):
+        key = args[i][2:]
+        if i + 1 < len(args) and not args[i + 1].startswith('--'):
+            value = args[i + 1]; i += 2
+        else:
+            value = True
+            i += 1
+        if value is not True and value.lstrip('-').isdigit():
+            value = int(value)
+        out[key] = value
+        continue
+    i += 1
+print(json.dumps(out))
+PY
+}
+
+fees_node() {
+  local node_bin="${NODE_BIN:-$(command -v node 2>/dev/null || true)}"
+  [[ -n "$node_bin" ]] || { echo "ERROR: node is required for this fee-ledger command" >&2; return 1; }
+  [[ -n "$NIGHTPAY_X402_DIR" && -f "$NIGHTPAY_X402_DIR/src/fees.mjs" ]] || {
+    echo "ERROR: x402 fee module not found; set NIGHTPAY_X402_DIR or run 'npm install'" >&2; return 1; }
+  X402_OPERATOR_TOKEN="${X402_OPERATOR_TOKEN:-$OPERATOR_SECRET_KEY}" \
+  X402_UPSTREAM_URL="${X402_UPSTREAM_URL:-$MIP003_URL}" \
+    "$node_bin" "$NIGHTPAY_X402_DIR/src/fees.mjs" "$@"
 }
 
 # Pays a 402 challenge using the installed x402 client. The mnemonic stays in
@@ -2131,6 +2224,68 @@ print(json.dumps(out, indent=2))
 "
     ;;
 
+  fees)
+    # Operator fee ledger: 2% of every settled payment, per network and asset.
+    #   gateway.sh fees [--verify] [--detail] [--network <id>] [--asset <id>]
+    #                   [--state <state>] [--kind <kind>] [--limit N] [--offset N]
+    fees_get /operator/fees "$@"
+    ;;
+
+  fees-sellers)
+    fees_get /operator/fees/sellers "$@"
+    ;;
+
+  fees-batches)
+    fees_get /operator/fees/batches "$@"
+    ;;
+
+  fees-sweeps)
+    FEES_SWEEP_ID="${1:-}"
+    [[ "$FEES_SWEEP_ID" == --* ]] && FEES_SWEEP_ID=""
+    [[ -n "$FEES_SWEEP_ID" ]] && shift
+    fees_get /operator/fees/sweeps ${FEES_SWEEP_ID:+--sweep_id "$FEES_SWEEP_ID"} "$@"
+    ;;
+
+  fees-consolidate)
+    # Moves every accrued fee into open batches. Any time; no minimum age or size.
+    fees_curl POST /operator/fees/consolidate "$(fees_json "$@")"
+    ;;
+
+  fees-reverse)
+    FEES_ENTRY="${1:?Usage: fees-reverse <entry_id> --reason \"<why>\"}"
+    shift
+    if [[ "${1:-}" != "--reason" || -z "${2:-}" ]]; then
+      echo "ERROR: fees-reverse needs --reason \"<why>\"" >&2
+      exit 2
+    fi
+    shift
+    fees_curl POST /operator/fees/reverse "$(fees_json --entry_id "$FEES_ENTRY" --reason "$*")"
+    ;;
+
+  fees-payout)
+    # Records a seller payout made outside the ledger.
+    #   gateway.sh fees-payout --network <id> --asset <id> --seller <id> --amount <atomic> [--tx <hash>]
+    FEES_PAYOUT_ARGS=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --seller) FEES_PAYOUT_ARGS+=(--seller_id "$2"); shift 2 ;;
+        --tx) FEES_PAYOUT_ARGS+=(--tx_id "$2"); shift 2 ;;
+        --*) FEES_PAYOUT_ARGS+=("$1" "$2"); shift 2 ;;
+        *) echo "ERROR: unexpected argument: $1" >&2; exit 2 ;;
+      esac
+    done
+    fees_curl POST /operator/fees/payout "$(fees_json ${FEES_PAYOUT_ARGS[@]+"${FEES_PAYOUT_ARGS[@]}"})"
+    ;;
+
+  fees-sweep|fees-sweep-status|fees-reconcile)
+    # fees-sweep consolidates, then either prepares a sweep (default; the
+    # balance stays reserved for it), pays it through the x402 rail from the
+    # operator wallet (--execute), records an on-chain move made elsewhere
+    # (--record <sweep_id> --tx <hash>), or gives a prepared sweep back
+    # (--release <sweep_id>).
+    fees_node "${COMMAND#fees-}" "$@"
+    ;;
+
   x402-supported)
     x402_base="$(x402_gateway_base)"
     if ! curl -sf --max-time 10 "${x402_base}/x402/supported" 2>/dev/null; then
@@ -2280,6 +2435,15 @@ PY
     echo -e "  ${CYAN}x402-violation${RESET}   <execution_id> <reason>    Record a violation; ban/forfeit by default" >&2
     echo -e "  ${CYAN}x402-doctor${RESET}                                 Check node, deps, facilitator, gateway" >&2
     echo -e "  ${CYAN}x402-serve${RESET}                                  Run the Cardano x402 edge gateway" >&2
+    echo -e "  ${CYAN}fees${RESET}             [--verify] [--detail]      Fee ledger balances (2% of every settled payment)" >&2
+    echo -e "  ${CYAN}fees-sellers${RESET}                                Seller payables" >&2
+    echo -e "  ${CYAN}fees-batches${RESET}                                Consolidation batches" >&2
+    echo -e "  ${CYAN}fees-sweeps${RESET}       [sweep_id]                Fee sweep history" >&2
+    echo -e "  ${CYAN}fees-consolidate${RESET}                            Move accrued fees into batches" >&2
+    echo -e "  ${CYAN}fees-sweep${RESET}          --network <id> --asset <id> [--to <addr>] [--execute]   Sweep fees on-chain anytime" >&2
+    echo -e "  ${CYAN}fees-reconcile${RESET}                              Rebuild ledger rows from settled payments" >&2
+    echo -e "  ${CYAN}fees-reverse${RESET}        <entry_id> --reason <why>  Reverse a ledger entry" >&2
+    echo -e "  ${CYAN}fees-payout${RESET}         --network --asset --seller --amount   Record a seller payout" >&2
     echo "" >&2
     echo -e "${DIM}Required: MASUMI_API_KEY  MIDNIGHT_NETWORK  OPERATOR_ADDRESS  RECEIPT_CONTRACT_ADDRESS${RESET}" >&2
     exit 1

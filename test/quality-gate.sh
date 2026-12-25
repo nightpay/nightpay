@@ -45,6 +45,7 @@ run_step "MIP-003 strict mode" "test/mip003-strict.sh"
 run_py "Marketplace HTTP flows" "test/marketplace.py"
 run_py "Masumi transport" "test/masumi-transport.py"
 run_step "Fee ledger + scale" "test/fee-ledger.sh"
+run_step "Fee ledger CLI" "test/fees-cli.sh"
 run_step "x402 edge gate" "test/x402-gate.sh"
 run_step "Action governance" "test/action-governance.sh"
 echo

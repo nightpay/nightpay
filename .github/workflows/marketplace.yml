@@ -42,6 +42,7 @@ jobs:
           bash test/x402-gate.sh
           bash test/action-governance.sh
           bash test/fee-ledger.sh
+          bash test/fees-cli.sh
         env:
           VITE_MIP_URL: /mip
           VITE_BRIDGE_URL: /api

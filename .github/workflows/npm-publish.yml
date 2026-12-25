@@ -93,6 +93,7 @@ jobs:
           bash test/x402-gate.sh
           bash test/action-governance.sh
           bash test/fee-ledger.sh
+          bash test/fees-cli.sh
 
       - name: Pack release tarball
         if: startsWith(github.ref, 'refs/tags/') && inputs.verify_only != true

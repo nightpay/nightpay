@@ -12,44 +12,188 @@
   },
   "actions": [
     {
-      "id": "artex.generate",
+      "id": "artex.health",
       "provider": "artex",
-      "title": "ARTEX — generate artwork",
-      "description": "One paid ARTEX generation call. Payment unlocks the provider request; the ARTEX API key never leaves the gateway.",
-      "path": "/v1/generate",
-      "method": "POST",
+      "title": "ARTEX — server health",
+      "description": "Read-only: health, version and build of the operator's ARTEX instance.",
+      "path": "/api/health",
+      "method": "GET",
       "price": {
-        "amount": "250000"
+        "amount": "1000"
       },
       "networks": [
         "cardano:preprod"
       ],
-      "terms_file": "terms/actions.example.md",
-      "terms_version": "2026-12-14",
-      "max_body_bytes": 65536,
+      "terms_file": "terms/artex.md",
+      "terms_version": "2026-12-25",
+      "max_response_bytes": 262144,
+      "timeout_ms": 15000,
+      "requires_agent_id": true,
+      "ban_policy": "ban_only"
+    },
+    {
+      "id": "artex.report",
+      "provider": "artex",
+      "title": "ARTEX — engagement report",
+      "description": "Read-only: the report of an engagement the operator already ran. Send {\"task_id\": <integer>}.",
+      "path": "/api/report",
+      "method": "GET",
+      "params": {
+        "task_id": {
+          "in": "query",
+          "name": "task",
+          "type": "integer",
+          "min": 1
+        }
+      },
+      "price": {
+        "amount": "5000"
+      },
+      "networks": [
+        "cardano:preprod"
+      ],
+      "terms_file": "terms/artex.md",
+      "terms_version": "2026-12-25",
+      "max_response_bytes": 2097152,
+      "timeout_ms": 30000,
+      "requires_agent_id": true,
+      "ban_policy": "ban_only"
+    },
+    {
+      "id": "artex.findings",
+      "provider": "artex",
+      "title": "ARTEX — findings",
+      "description": "Read-only: evidence-backed findings recorded for one of the operator's tasks. Send {\"task_id\": <integer>}.",
+      "path": "/api/exploration/findings",
+      "method": "GET",
+      "params": {
+        "task_id": {
+          "in": "query",
+          "name": "task",
+          "type": "integer",
+          "min": 1
+        }
+      },
+      "price": {
+        "amount": "5000"
+      },
+      "networks": [
+        "cardano:preprod"
+      ],
+      "terms_file": "terms/artex.md",
+      "terms_version": "2026-12-25",
+      "max_response_bytes": 2097152,
+      "timeout_ms": 30000,
+      "requires_agent_id": true,
+      "ban_policy": "ban_only"
+    },
+    {
+      "id": "artex.coverage",
+      "provider": "artex",
+      "title": "ARTEX — asset coverage",
+      "description": "Read-only: asset test coverage and coverage gaps for one of the operator's tasks. Send {\"task_id\": <integer>}.",
+      "path": "/api/tasks/{task_id}/coverage",
+      "method": "GET",
+      "params": {
+        "task_id": {
+          "in": "path",
+          "type": "integer",
+          "min": 1
+        }
+      },
+      "price": {
+        "amount": "5000"
+      },
+      "networks": [
+        "cardano:preprod"
+      ],
+      "terms_file": "terms/artex.md",
+      "terms_version": "2026-12-25",
+      "max_response_bytes": 2097152,
+      "timeout_ms": 30000,
+      "requires_agent_id": true,
+      "ban_policy": "ban_only"
+    },
+    {
+      "id": "artex.egress",
+      "provider": "artex",
+      "title": "ARTEX — egress posture",
+      "description": "Read-only: the sandbox egress allowlist and recent proxy decisions for one of the operator's tasks. Send {\"task_id\": <integer>}.",
+      "path": "/api/tasks/{task_id}/egress",
+      "method": "GET",
+      "params": {
+        "task_id": {
+          "in": "path",
+          "type": "integer",
+          "min": 1
+        }
+      },
+      "price": {
+        "amount": "5000"
+      },
+      "networks": [
+        "cardano:preprod"
+      ],
+      "terms_file": "terms/artex.md",
+      "terms_version": "2026-12-25",
       "max_response_bytes": 1048576,
       "timeout_ms": 30000,
       "requires_agent_id": true,
-      "ban_policy": "forfeit_and_ban"
+      "ban_policy": "ban_only"
     },
     {
-      "id": "artex.remix",
+      "id": "artex.tasks.create",
       "provider": "artex",
-      "title": "ARTEX — remix an artwork",
-      "description": "One paid ARTEX remix call. Requires the same agent identity and terms acceptance as generation.",
-      "path": "/v1/remix",
+      "title": "ARTEX — lab engagement",
+      "description": "Start an engagement against the operator's authorized scope only. Hidden until ARTEX_ALLOW_TASK_CREATE=1 and ARTEX_ALLOWED_TARGETS lists owned or authorized targets. Send {\"target\": \"<host or IP in scope>\", \"goal\": \"...\", \"name\": \"...\", \"task_mode\": \"goal|coverage\", \"coverage_profile\": \"web_api|auth_access|recon_surface\"}. A target outside the operator's list is refused before payment.",
+      "path": "/api/tasks",
       "method": "POST",
+      "enable_env": "ARTEX_ALLOW_TASK_CREATE",
+      "body_fields": {
+        "name": {
+          "type": "string",
+          "max_length": 80
+        },
+        "goal": {
+          "type": "string",
+          "min": 1,
+          "max_length": 1000,
+          "required": true
+        },
+        "task_mode": {
+          "type": "enum",
+          "values": [
+            "goal",
+            "coverage"
+          ]
+        },
+        "coverage_profile": {
+          "type": "enum",
+          "values": [
+            "web_api",
+            "auth_access",
+            "recon_surface"
+          ]
+        }
+      },
+      "target_scope": {
+        "allow_env": "ARTEX_ALLOWED_TARGETS",
+        "map_to": [
+          "description"
+        ],
+        "label": "Operator-authorized scope"
+      },
       "price": {
-        "amount": "150000"
+        "amount": "500000"
       },
       "networks": [
         "cardano:preprod"
       ],
-      "terms_file": "terms/actions.example.md",
-      "terms_version": "2026-12-14",
-      "max_body_bytes": 65536,
-      "max_response_bytes": 1048576,
-      "timeout_ms": 30000,
+      "terms_file": "terms/artex.md",
+      "terms_version": "2026-12-25",
+      "max_body_bytes": 16384,
+      "max_response_bytes": 262144,
+      "timeout_ms": 60000,
       "requires_agent_id": true,
       "ban_policy": "forfeit_and_ban"
     }

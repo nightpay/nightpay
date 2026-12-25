@@ -11,7 +11,7 @@ import { createApp } from "../src/app.mjs";
 import { ConfigError, loadConfig, publicConfig } from "../src/config.mjs";
 import { feeAccrualFor, reconcileFees } from "../src/fees.mjs";
 import { buildProviderRequest } from "../src/action-request.mjs";
-import { loadActionCatalog, parseTargetScope, targetAllowed } from "../src/actions.mjs";
+import { loadActionCatalog, parseTargetScope, renderBoardHtml, targetAllowed } from "../src/actions.mjs";
 
 const PAY_TO = "addr_test1vz9d7ydn7r0m6jv8h0n7x5zq3m4y6k2w8s9p0c1d2e3f4g5h6j7k8l9m0n";
 const TREASURY = `${PAY_TO.slice(0, -6)}trea50`;
@@ -754,4 +754,92 @@ test("prepare refuses sweeps that are no longer open and treasury misconfigurati
   assert.deepEqual(publicConfig(configured).fee_sweeps, { networks: ["cardano:preprod"] });
   assert.equal(JSON.stringify(publicConfig(configured)).includes(TREASURY.slice(12)), false);
   assert.deepEqual(loadConfig(base).treasuryByNetwork, {});
+});
+
+// ─── Shipped example ─────────────────────────────────────────────────────────
+
+test("the shipped ARTEX example catalog loads and the board explains inputs, scope and fee", async () => {
+  const exampleFile = fileURLToPath(new URL("../actions.example.json", import.meta.url));
+  const base = {
+    X402_ENABLED: "1",
+    X402_NETWORKS: "cardano:preprod",
+    X402_PAY_TO_PREPROD: PAY_TO,
+    X402_OPERATOR_TOKEN: "operator-secret",
+    X402_ACTIONS_ENABLED: "1",
+    X402_ACTIONS_FILE: exampleFile,
+    NIGHTPAY_DATA_DIR: os.tmpdir(),
+  };
+  const config = loadConfig(base);
+  const providerEnv = { ARTEX_BASE_URL: "http://127.0.0.1:8787", ARTEX_API_KEY: "artex-secret" };
+
+  // Read-only by default: starting engagements is not even listed.
+  const readOnly = loadActionCatalog(config, providerEnv);
+  assert.deepEqual(
+    readOnly.actions.map((action) => action.id),
+    ["artex.health", "artex.report", "artex.findings", "artex.coverage", "artex.egress"],
+  );
+  assert.equal(readOnly.actions.every((action) => action.method === "GET"), true);
+
+  // Opting in without declaring an authorized scope is a configuration error.
+  assert.throws(() => loadActionCatalog(config, { ...providerEnv, ARTEX_ALLOW_TASK_CREATE: "1" }), ConfigError);
+  assert.throws(
+    () => loadActionCatalog(config, { ...providerEnv, ARTEX_ALLOW_TASK_CREATE: "1", ARTEX_ALLOWED_TARGETS: "10.20.0.0/64" }),
+    ConfigError,
+  );
+
+  const catalog = loadActionCatalog(config, {
+    ...providerEnv,
+    ARTEX_ALLOW_TASK_CREATE: "1",
+    ARTEX_ALLOWED_TARGETS: "Lab.Example.test., 10.20.0.0/16,2001:db8::/32",
+  });
+  assert.equal(catalog.actions.length, 6);
+  const create = catalog.byId.get("artex.tasks.create");
+  assert.equal(create.requiresAgentId, true);
+  assert.equal(create.banPolicy, "forfeit_and_ban");
+  assert.deepEqual(create.targetScope.mapTo, ["description"]);
+  // The terms carry the authorization attestation and are hashed per action.
+  assert.match(create.termsText, /Authorized use only/);
+  assert.equal(catalog.actions.every((action) => action.termsHash === create.termsHash), true);
+  assert.equal(catalog.actions.every((action) => action.termsFile.endsWith(path.join("terms", "artex.md"))), true);
+
+  // Only declared inputs reach ARTEX; the provider's query names are the catalog's.
+  const report = buildProviderRequest(catalog.byId.get("artex.report"), { task_id: 7, description: "203.0.113.9", extra: 1 });
+  assert.equal(report.url.href, "http://127.0.0.1:8787/api/report?task=7");
+  assert.equal(report.providerBody, undefined);
+  assert.equal(buildProviderRequest(catalog.byId.get("artex.coverage"), { task_id: 12 }).url.href, "http://127.0.0.1:8787/api/tasks/12/coverage");
+  assert.equal(buildProviderRequest(catalog.byId.get("artex.health"), {}).url.href, "http://127.0.0.1:8787/api/health");
+
+  // The target is replaced by the operator's authorized entry, or refused.
+  const scoped = buildProviderRequest(create, {
+    name: "lab run",
+    goal: "map the exposed surface",
+    task_mode: "coverage",
+    coverage_profile: "recon_surface",
+    target: "10.20.31.7",
+    api_key: "should-not-pass",
+  });
+  assert.deepEqual(scoped.providerBody, {
+    name: "lab run",
+    goal: "map the exposed surface",
+    task_mode: "coverage",
+    coverage_profile: "recon_surface",
+    description: "10.20.31.7",
+  });
+  assert.equal(buildProviderRequest(create, { goal: "x", target: "lab.example.test" }).providerBody.description, "lab.example.test");
+  assert.equal(buildProviderRequest(create, { goal: "x", target: "2001:db8::5" }).providerBody.description, "2001:db8::5");
+  for (const [target, code] of [["evil.example", "target_out_of_scope"], ["10.21.0.1", "target_out_of_scope"], ["", "target_required"], ["http://lab.example.test", "target_invalid"]]) {
+    assert.throws(() => buildProviderRequest(create, { goal: "x", target }), (error) => error.code === code, `${target} -> ${code}`);
+  }
+  assert.throws(() => buildProviderRequest(create, { target: "lab.example.test" }), (error) => error.code === "missing_param");
+
+  // The public view and the board describe the scope without publishing it.
+  const view = catalog.public.find((action) => action.id === "artex.tasks.create");
+  assert.deepEqual(view.scope, { field: "target", authorized_target_count: 3, label: "Operator-authorized scope" });
+  const html = renderBoardHtml(catalog, [], "http://127.0.0.1:4020");
+  assert.equal(html.includes("lab.example.test") || html.includes("10.20.") || html.includes("2001:db8"), false);
+  assert.equal(html.includes("prompt"), false); // no artwork-API placeholder
+  assert.equal(html.includes("3 authorized target(s), never published"), true);
+  assert.equal(html.includes("task_id: integer"), true);
+  assert.equal(html.includes("--action artex.report --body &#39;{&quot;task_id&quot;:1}&#39; --json"), true);
+  assert.equal(html.includes("--action artex.health --json"), true);
 });

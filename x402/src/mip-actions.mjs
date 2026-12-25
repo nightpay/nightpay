@@ -1,8 +1,11 @@
 export class MipActionError extends Error {
-  constructor(message, status = 503) {
+  constructor(message, status = 503, code = null, body = null) {
     super(message);
     this.name = "MipActionError";
     this.status = status;
+    // Machine-readable reason from the MIP response body, when it sent one.
+    this.code = code;
+    this.body = body;
   }
 }
 
@@ -34,7 +37,12 @@ async function mipActionRequest(config, path, { method = "POST", body, fetchImpl
     data = { error: text.slice(0, 200) };
   }
   if (!response.ok) {
-    throw new MipActionError(data.error || `MIP action governance HTTP ${response.status}`, response.status);
+    throw new MipActionError(
+      data.error || `MIP action governance HTTP ${response.status}`,
+      response.status,
+      typeof data.code === "string" ? data.code : null,
+      data,
+    );
   }
   return data;
 }

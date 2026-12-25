@@ -345,8 +345,8 @@ Annotations: `{ readOnly: false, destructive: false, idempotent: false, openWorl
 **x402_execute** — Pay for one board action and return the provider result. Requires the exact terms hash and an agent identity when the action demands it.
 Required params: `action_id` (string); optional `body` (JSON), `network`, `maxUsd`, `agentId`, `agentToken`
 Returns: `{ status, settle, body }`
-Command: `npx nightpay x402 execute --action artex.generate --body <json> --max-usd 0.50 --json`
-Security: provider URL/key never leave the gateway; terms are accepted via `X-NightPay-Terms-Accept`; violations can ban the agent/wallet and forfeit the fee.
+Command: `npx nightpay x402 execute --action <id> --body <json> --max-usd 0.50 --json` (example: `--action artex.report --body '{"task_id": 1}'`)
+Security: provider URL/key never leave the gateway; only the inputs an action declares reach the provider; terms are accepted via `X-NightPay-Terms-Accept`; violations can ban the agent/wallet and forfeit the fee. ARTEX actions are the operator's own installation: read-only by default, and engagement creation only for targets the operator is authorized to test (others get `403 target_out_of_scope` before payment).
 Annotations: `{ readOnly: false, destructive: false, idempotent: false, openWorld: true }`
 
 

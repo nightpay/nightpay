@@ -158,16 +158,17 @@ export async function reconcileFees(config, catalog, deps = {}) {
 function usage() {
   return `NightPay operator fee ledger
 
-Usage:
-  node src/fees.mjs balance [--network <id>] [--asset <id>] [--detail] [--verify] [--json]
-  node src/fees.mjs sellers [--network <id>] [--asset <id>] [--json]
-  node src/fees.mjs reconcile [--json]
-  node src/fees.mjs consolidate [--network <id>] [--asset <id>] [--json]
-  node src/fees.mjs sweep --network <id> --asset <id> [--to <treasury>] [--execute] [--json]
-  node src/fees.mjs sweep --record <sweep_id> --tx <hash> [--json]
-  node src/fees.mjs sweep-status <sweep_id> [--json]
-  node src/fees.mjs reverse <entry_id> --reason "<why>" [--json]
-  node src/fees.mjs payout --network <id> --asset <id> --seller <id> --amount <atomic> [--tx <hash>] [--json]
+Usage (npx nightpay fees <command>, or: npx nightpay x402 fees <command>):
+  balance [--network <id>] [--asset <id>] [--detail] [--verify] [--json]
+  sellers [--network <id>] [--asset <id>] [--json]
+  reconcile [--json]
+  consolidate [--network <id>] [--asset <id>] [--json]
+  sweep --network <id> --asset <id> [--to <treasury>] [--execute] [--json]
+  sweep --record <sweep_id> --tx <hash> [--json]
+  sweep --release <sweep_id> [--json]
+  sweep-status <sweep_id> [--json]
+  reverse <entry_id> --reason "<why>" [--json]
+  payout --network <id> --asset <id> --seller <id> --amount <atomic> [--tx <hash>] [--json]
 
 Environment:
   X402_UPSTREAM_URL / MIP_PORT     MIP-003 base URL that holds the ledger
@@ -179,19 +180,40 @@ Environment:
 Any accrued amount consolidates and sweeps immediately; there is no minimum age or size.`;
 }
 
+const BOOL_FLAGS = new Set(["help", "h", "json", "execute", "record", "release", "detail", "verify"]);
+// Options each command accepts; anything else is a typo and exits 2.
+const OPTIONS = {
+  balance: ["network", "asset", "state", "kind", "limit", "offset"],
+  sellers: ["network", "asset"],
+  reconcile: [],
+  consolidate: ["network", "asset"],
+  sweep: ["network", "asset", "to", "tx", "gateway"],
+  "sweep-status": [],
+  reverse: ["reason"],
+  payout: ["network", "asset", "seller", "amount", "tx"],
+};
+
 function parseArgs(argv) {
   const args = { command: "balance", json: false, flags: {}, positional: [] };
-  if (argv.length && COMMANDS.has(argv[0])) argv = argv.slice(1);
+  // A leading word is always the command, known or not: `fees spend` must not
+  // fall through and run `balance`.
+  if (argv.length && /^[a-z][a-z-]*$/.test(argv[0]) && !BOOL_FLAGS.has(argv[0])) {
+    args.command = argv[0];
+    argv = argv.slice(1);
+  }
+  const allowed = new Set(OPTIONS[args.command]);
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
     if (token === "--help" || token === "-h") args.flags.help = true;
     else if (token === "--json") args.json = true;
     else if (token === "--execute") args.flags.execute = true;
     else if (token === "--record") args.flags.record = true;
+    else if (token === "--release") args.flags.release = true;
     else if (token === "--detail") args.flags.detail = true;
     else if (token === "--verify") args.flags.verify = true;
     else if (token.startsWith("--")) {
       const key = token.slice(2);
+      if (!allowed.has(key)) throw new Error(`unknown option ${token} for '${args.command}'`);
       const value = argv[index + 1];
       if (value === undefined || value.startsWith("--")) throw new Error(`${token} requires a value`);
       args.flags[key] = value;
@@ -272,7 +294,16 @@ async function main() {
   }
   if (args.flags.help || !COMMANDS.has(args.command)) {
     if (!args.flags.help) process.exitCode = 2;
-    console.log(args.flags.help ? usage() : `[fees] unknown command: ${args.command}\n\n${usage()}`);
+    if (args.flags.help) console.log(usage());
+    else {
+      console.error(`[fees] unknown command: ${args.command}\n\n${usage()}`);
+    }
+    return;
+  }
+  const takesPositional = args.command === "sweep-status" || args.command === "reverse";
+  if (takesPositional && args.positional.length !== 1) {
+    console.error(`[fees] ${args.command} needs exactly one argument\n\n${usage()}`);
+    process.exitCode = 2;
     return;
   }
   let config;
@@ -308,9 +339,12 @@ async function main() {
         mipOperatorGet(config, "/operator/fees", {
           network: flags.network,
           asset: flags.asset,
+          state: flags.state,
+          kind: flags.kind,
           verify: flags.verify ? "1" : undefined,
-          detail: flags.detail ? "1" : undefined,
-          limit: "200",
+          detail: flags.detail || flags.state || flags.kind ? "1" : undefined,
+          limit: flags.limit || "200",
+          offset: flags.offset,
         }),
       );
       if (!data) break;
@@ -324,7 +358,12 @@ async function main() {
         console.log(`\n${balance.network} · ${balance.asset}`);
         console.log(`  volume            ${balance.gross_volume}`);
         console.log(`  operator fee      ${balance.fee_total}   (marketplace rate ${balance.marketplace_fee})`);
-        console.log(`  available to sweep ${balance.available.amount}   accrued ${balance.available.accrued} · consolidated ${balance.available.consolidated}`);
+        console.log(
+          `  available to sweep ${balance.available.amount}   accrued ${balance.available.accrued} · consolidated ${balance.available.consolidated}` +
+            (balance.available.reserved
+              ? ` · reserved by ${balance.prepared_sweeps} prepared sweep(s) ${balance.available.reserved}`
+              : ""),
+        );
         console.log(`  swept             ${balance.swept}`);
         console.log(`  owed to sellers   ${balance.seller_total}`);
         for (const [kind, amount] of Object.entries(balance.by_kind || {})) {
@@ -456,40 +495,73 @@ async function main() {
     case "sweep": {
       const network = String(flags.network || "");
       const asset = String(flags.asset || "");
+      const sweepId = args.positional[0] || "";
+      const finishSweep = async (label, payload) => {
+        const data = await run(label, () => mipOperatorRequest(config, "/operator/fees/sweep/settle", payload));
+        if (!data) return null;
+        if (json) {
+          emit(data);
+          return data;
+        }
+        const sweep = data.sweep;
+        console.log(
+          sweep.state === "settled"
+            ? `Sweep ${sweep.sweep_id} recorded as moved on-chain: ${sweep.tx_id}`
+            : `Sweep ${sweep.sweep_id} released · ${sweep.amount} ${sweep.asset} back in the sweepable balance`,
+        );
+        return data;
+      };
+      if (flags.record || flags.release) {
+        if (!sweepId || (flags.record && !flags.tx)) {
+          console.error("[fees] usage: sweep --record <sweep_id> --tx <hash> | sweep --release <sweep_id>");
+          process.exitCode = 2;
+          break;
+        }
+        await finishSweep(
+          flags.record ? "sweep record" : "sweep release",
+          flags.record
+            ? { sweep_id: sweepId, tx_id: flags.tx, state: "settled" }
+            : { sweep_id: sweepId, state: "failed", note: "released: never paid" },
+        );
+        break;
+      }
       if (!network || !asset) {
         console.error("[fees] --network and --asset are required (see `fees balance`)");
         process.exitCode = 2;
         break;
       }
-      if (flags.record) {
-        const sweepId = args.positional[0];
-        if (!sweepId || !flags.tx) {
-          console.error("[fees] --record needs the sweep id and --tx <transaction hash>");
-          process.exitCode = 2;
-          break;
-        }
-        const data = await run("sweep record", () =>
-          mipOperatorRequest(config, "/operator/fees/sweep/settle", {
-            sweep_id: sweepId,
-            tx_id: flags.tx,
-            state: "settled",
-          }),
-        );
-        if (!data) break;
-        if (json) {
-          emit(data);
-          break;
-        }
-        console.log(`Sweep ${data.sweep.sweep_id} recorded as moved on-chain: ${data.sweep.tx_id}`);
-        break;
-      }
 
       await run("consolidate", () => mipOperatorRequest(config, "/operator/fees/consolidate", { network, asset }));
       if (failed) break;
-      const created = await run("sweep", () =>
-        mipOperatorRequest(config, "/operator/fees/sweep", { network, asset, pay_to: flags.to }),
-      );
+      // An empty or fully reserved ledger is a normal result for a scheduled
+      // sweep, not a failure.
+      let idle = null;
+      const created = await run("sweep", async () => {
+        try {
+          return await mipOperatorRequest(config, "/operator/fees/sweep", { network, asset, pay_to: flags.to });
+        } catch (error) {
+          if (error instanceof MipActionError && error.code === "nothing_to_sweep") {
+            idle = {
+              nothing_to_sweep: true,
+              network,
+              asset,
+              detail: error.body?.detail || null,
+              prepared_sweeps: error.body?.prepared_sweeps || [],
+            };
+            return idle;
+          }
+          throw error;
+        }
+      });
       if (!created) break;
+      if (created === idle) {
+        if (json) {
+          emit(idle);
+          break;
+        }
+        console.log(`Nothing to sweep for ${network} ${asset}: ${idle.detail}.`);
+        break;
+      }
       const sweep = created.sweep;
       if (!flags.execute) {
         if (json) {
@@ -500,7 +572,7 @@ async function main() {
           `Sweep ${sweep.sweep_id} prepared · ${sweep.network} ${sweep.asset} · ${sweep.amount} over ${sweep.entry_count} entries`,
         );
         console.log(
-          "Nothing is locked. Record it once moved (`fees sweep --record <sweep_id> --tx <hash>`) or rerun with --execute to pay on-chain.",
+          "This balance is reserved for that sweep until it is paid or recorded. Pay it on-chain (`fees sweep … --execute`), record a transfer you made (`fees sweep --record <sweep_id> --tx <hash>`), or give it back (`fees sweep --release <sweep_id>`).",
         );
         break;
       }
@@ -517,7 +589,17 @@ async function main() {
         if (!response.ok) throw new Error(`${data.error || `HTTP ${response.status}`}${data.detail ? `: ${data.detail}` : ""}`);
         return data;
       });
-      if (!prepared) break;
+      if (!prepared) {
+        // No payment was attempted, so the reservation must not linger.
+        await run("sweep release", () =>
+          mipOperatorRequest(config, "/operator/fees/sweep/settle", {
+            sweep_id: sweep.sweep_id,
+            state: "failed",
+            note: "released: payment never started",
+          }),
+        );
+        break;
+      }
       if (!process.env.CARDANO_MNEMONIC) {
         console.error("[fees] CARDANO_MNEMONIC is required to sign the sweep from the operator wallet");
         process.exitCode = 1;

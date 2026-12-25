@@ -662,22 +662,58 @@ function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
+/** One-line description of everything the client may send for an action. */
+function inputSummary(action) {
+  const parts = [];
+  for (const spec of action.params) {
+    parts.push(`${spec.name}${spec.required ? "" : "?"}: ${spec.type}${spec.values ? ` [${spec.values.join("|")}]` : ""}`);
+  }
+  for (const spec of action.bodyFields || []) {
+    parts.push(`${spec.name}${spec.required ? "" : "?"}: ${spec.type}${spec.values ? ` [${spec.values.join("|")}]` : ""}`);
+  }
+  if (action.targetScope) parts.push("target: a host or IP inside the operator's authorized scope");
+  if (!parts.length) return action.method === "POST" ? "body: forwarded to the provider" : "none";
+  return parts.join(", ");
+}
+
+/** A copyable `--body` example built from the declared inputs. */
+function exampleCommand(action) {
+  const example = {};
+  for (const spec of action.params) {
+    example[spec.name] = spec.type === "integer" ? spec.min : spec.type === "enum" ? spec.values[0] : "…";
+  }
+  for (const spec of action.bodyFields || []) {
+    example[spec.name] =
+      spec.type === "integer" ? Math.max(spec.min, 1) : spec.type === "boolean" ? true : spec.type === "enum" ? spec.values[0] : "…";
+  }
+  if (action.targetScope) example.target = "<target in operator scope>";
+  const body = Object.keys(example).length ? ` --body '${JSON.stringify(example)}'` : "";
+  return `npx nightpay x402 execute --action ${action.id}${body} --json`;
+}
+
 /** Self-contained board HTML; safe to serve without the private ui/ submodule. */
 export function renderBoardHtml(catalog, hires = [], gatewayBase = "") {
   const actionCards = catalog.actions.map((action) => {
     const networks = action.networks.map(escapeHtml).join(", ");
     const asset = action.price.asset ? escapeHtml(action.price.asset) : "network default";
+    const fee =
+      action.seller ? `${action.seller.feeBps} bps · the rest goes to ${escapeHtml(action.seller.id)}` : "100% operator";
+    const scope = action.targetScope
+      ? `<dt>Scope</dt><dd>${escapeHtml(action.targetScope.label)} · ${action.targetScope.count} authorized target(s), never published. Anything else is refused before payment.</dd>`
+      : "";
     return `<article class="card">
   <h2>${escapeHtml(action.title)}</h2>
-  <p class="id">${escapeHtml(action.id)} · ${escapeHtml(action.provider)}</p>
+  <p class="id">${escapeHtml(action.id)} · ${escapeHtml(action.provider)} · ${escapeHtml(action.method)}</p>
   <p>${escapeHtml(action.description)}</p>
   <dl>
     <dt>Price</dt><dd>${escapeHtml(action.price.amount)} atomic units (${asset})</dd>
+    <dt>Inputs</dt><dd>${escapeHtml(inputSummary(action))}</dd>
     <dt>Networks</dt><dd>${networks}</dd>
     <dt>Terms</dt><dd><code>${escapeHtml(action.termsHash.slice(0, 16))}…</code> · <a href="${escapeHtml(action.termsUrl)}">read</a></dd>
     <dt>Ban policy</dt><dd>${escapeHtml(action.banPolicy)}</dd>
+    <dt>Operator fee</dt><dd>${fee}</dd>${scope}
   </dl>
-  <pre>npx nightpay x402 execute --action ${escapeHtml(action.id)} --body '{"prompt":"…"}'</pre>
+  <pre>${escapeHtml(exampleCommand(action))}</pre>
 </article>`;
   }).join("\n");
 
@@ -715,6 +751,6 @@ footer{padding:20px;color:#6f9a83;font-size:12px;border-top:1px solid #1d3b2c}
 ${actionCards || '<p>No actions configured.</p>'}
 ${hireCards}
 </main>
-<footer>Fees are settled to the operator. Terms violations can result in a ban and forfeiture of paid/escrowed value. Provider credentials never leave the gateway.</footer>
+<footer>The operator fee is settled to the operator; a third-party provider keeps its declared share. Terms violations can result in a ban and forfeiture of paid/escrowed value. Provider credentials never leave the gateway.</footer>
 </body></html>`;
 }
