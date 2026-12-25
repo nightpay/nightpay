@@ -9,6 +9,7 @@ import {
   createActionExecutor,
   executionIdFromContext,
 } from "./action-executor.mjs";
+import { validateActionRequest } from "./action-request.mjs";
 import {
   actionCatalogView,
   actionForPath,
@@ -16,6 +17,7 @@ import {
   loadActionCatalog,
   renderBoardHtml,
 } from "./actions.mjs";
+import { accrueSettledFee } from "./fees.mjs";
 import { FileMasumiTermsStorage } from "./masumi-store.mjs";
 import { fetchHires, updateActionExecution } from "./mip-actions.mjs";
 import {
@@ -27,6 +29,16 @@ import {
 import { bindJob, createProxy, extractJobId } from "./proxy.mjs";
 import { createReceiptWriter, settlementRecord } from "./receipts.mjs";
 import { buildRoutes } from "./routes.mjs";
+import {
+  SWEEP_PREPARE_PATH,
+  SWEEP_ROUTE,
+  createSweepBook,
+  isSweepPath,
+  isSweepPreparePath,
+  prepareSweep,
+  recordSweepSettlement,
+  sweepRouteOptions,
+} from "./sweeps.mjs";
 import { createCardanoScheme } from "./scheme.mjs";
 
 function unsafeRequestPath(req) {
@@ -60,9 +72,16 @@ function constantTimeEqual(a, b) {
 
 export function isOperatorBypass(req, config) {
   if (!config.operatorBypass || !config.operatorToken) return false;
+  return isOperatorLocal(req, config);
+}
+
+/**
+ * The operator calling this gateway from its own host: loopback peer, no
+ * proxy hop in front, and the operator bearer. Independent of the bypass flag.
+ */
+export function isOperatorLocal(req, config) {
+  if (!config.operatorToken) return false;
   if (!isLoopback(req.socket?.remoteAddress)) return false;
-  // A reverse proxy (Caddy) also connects from loopback; only direct local
-  // operator requests without forwarded headers may use the bypass.
   if (req.get("x-forwarded-for")) return false;
   const match = /^Bearer\s+(.+)$/i.exec(req.get("authorization") || "");
   return Boolean(match && constantTimeEqual(match[1], config.operatorToken));
@@ -127,6 +146,16 @@ function actionForTransport(catalog, context) {
   return actionForPath(catalog, method, pathname);
 }
 
+function headerFromContext(context, name) {
+  const transport = context?.transportContext?.request || context?.transportContext || context;
+  try {
+    const value = (transport?.adapter || transport)?.getHeader?.(name);
+    return typeof value === "string" ? value.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
 /**
  * Builds the Express app, resource server and proxy. The facilitator must be
  * reachable during construction (`initialize()`), so a misconfigured rail fails
@@ -173,6 +202,8 @@ export async function createApp(config, deps = {}) {
     throw new Error("X402_ACTIONS_ENABLED=1 requires X402_OPERATOR_TOKEN (or OPERATOR_SECRET_KEY)");
   }
   const catalog = deps.catalog || loadActionCatalog(config, deps.env || process.env);
+  // Fee sweeps ride the ordinary verify/settle path with a per-request amount.
+  const sweepBook = createSweepBook();
 
   server.onAfterSettle(async (context) => {
     try {
@@ -186,6 +217,19 @@ export async function createApp(config, deps = {}) {
         jobId,
       });
       await receipts.write(record);
+      if (isSweepPath(record.method, record.route)) {
+        // The operator's own transfer of already-booked fees: not revenue.
+        const sweepId = headerFromContext(context, "x-nightpay-sweep-id");
+        const settled = await recordSweepSettlement(config, sweepId, record.tx, {
+          fetchImpl: deps.mipFetchImpl || fetch,
+        });
+        sweepBook.remove(sweepId);
+        console.log(
+          `[x402] fee sweep ${sweepId} moved on-chain tx=${record.tx || "?"} amount=${record.amount} state=${settled?.state || "unconfirmed"}`,
+        );
+        return;
+      }
+      await accrueSettledFee(config, catalog, context, record, deps);
       if (jobId) {
         await safeBind(config, {
           job_id: jobId,
@@ -316,6 +360,11 @@ export async function createApp(config, deps = {}) {
 
   const routes = {
     ...(deps.routes || buildRoutes(config)),
+    [SWEEP_ROUTE]: {
+      accepts: sweepRouteOptions(config, sweepBook),
+      description: "NightPay operator fee sweep",
+      mimeType: "application/json",
+    },
     ...buildActionRoutes(catalog),
   };
   const httpServer = new x402HTTPResourceServer(server, routes);
@@ -436,10 +485,51 @@ export async function createApp(config, deps = {}) {
     "/x402/supported",
     "/x402/config",
   ]);
+
+  // Operator-only: registers a prepared ledger sweep so its amount and treasury
+  // address are what the payment middleware asks the operator wallet to pay.
+  app.post(SWEEP_PREPARE_PATH, async (req, res) => {
+    if (!isOperatorLocal(req, config)) {
+      return res.status(403).json({ error: "operator auth required" });
+    }
+    try {
+      return res.json(await prepareSweep(config, sweepBook, req.body, { fetchImpl: deps.mipFetchImpl || fetch }));
+    } catch (error) {
+      return res
+        .status(Number.isInteger(error?.status) ? error.status : 500)
+        .json({ error: error?.code || "sweep_prepare_failed", detail: String(error?.message || error) });
+    }
+  });
+
+  app.use((req, res, next) => {
+    // Input contract and authorization scope are enforced before a 402, so a
+    // malformed or out-of-scope request is never asked for payment.
+    const action = actionForPath(catalog, req.method, req.path);
+    if (action) {
+      if (req.rawBody && req.rawBody.length > action.maxBodyBytes) {
+        return res.status(413).json({ error: "action_request_too_large" });
+      }
+      const check = validateActionRequest(action, req.body);
+      if (!check.ok) {
+        return res
+          .status(check.code === "target_out_of_scope" ? 403 : 400)
+          .json({ error: check.code, detail: check.message, field: check.field });
+      }
+    }
+    if (isSweepPath(req.method, req.path) && !sweepBook.get(req.get("x-nightpay-sweep-id"))) {
+      return res.status(404).json({ error: "sweep_not_prepared" });
+    }
+    return next();
+  });
+
   app.use((req, res, next) => {
     if (req.method === "GET" && publicX402Paths.has(req.path)) return next();
     if (actionForPath(catalog, req.method, req.path)) {
       // Paid actions are never operator-bypassed: the provider call must be paid.
+      return middleware(req, res, next);
+    }
+    if (isSweepPath(req.method, req.path)) {
+      // A sweep is a real transfer; the operator token never waives it.
       return middleware(req, res, next);
     }
     if (isOperatorBypass(req, config)) {
@@ -449,6 +539,11 @@ export async function createApp(config, deps = {}) {
     return middleware(req, res, next);
   });
 
+  app.use((req, res, next) => {
+    if (!isSweepPath(req.method, req.path)) return next();
+    // Reached only after the facilitator accepted the operator's payment.
+    return res.json({ ok: true, sweep_id: req.get("x-nightpay-sweep-id"), state: "submitted" });
+  });
   app.use(createActionExecutor(config, catalog, deps));
   app.use(createProxy(config, { fetchImpl: deps.fetchImpl }));
 

@@ -43,6 +43,17 @@ export function mipOperatorRequest(config, path, payload, options = {}) {
   return mipActionRequest(config, path, { ...options, body: payload });
 }
 
+/** Operator-authenticated GET against MIP-003 (no body). */
+export function mipOperatorGet(config, path, query = {}, options = {}) {
+  const target = new URL(path, config.upstreamUrl);
+  for (const [key, value] of Object.entries(query || {})) {
+    if (value !== undefined && value !== null && value !== "") {
+      target.searchParams.set(key, String(value));
+    }
+  }
+  return mipActionRequest(config, target.toString(), { ...options, method: "GET", body: undefined });
+}
+
 export function preflightAction(config, payload, options = {}) {
   return mipActionRequest(config, "/operator/actions/preflight", { ...options, body: payload });
 }

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { decodeCardanoTransaction } from "@x402/cardano";
 import { actionForPath } from "./actions.mjs";
+import { buildProviderRequest, validateActionRequest } from "./action-request.mjs";
 import {
   MipActionError,
   preflightAction,
@@ -137,6 +138,12 @@ export function actionPreflightHook(config, catalog, deps = {}) {
     const termsHash = headerFromContext(context, "x-nightpay-terms-accept").trim();
     if (termsHash && termsHash !== action.termsHash) {
       return { abort: true, reason: "terms_mismatch" };
+    }
+    // Input contract and (for scoped tools) the authorization fence are checked
+    // before any 402, so an invalid or out-of-scope request is never asked to pay.
+    const check = validateActionRequest(action, bodyFromContext(context));
+    if (!check.ok) {
+      return { abort: true, reason: check.code };
     }
     if (!agentToken) return;
     if (agentId && !AGENT_ID.test(agentId)) {
@@ -291,6 +298,13 @@ export function createActionExecutor(config, catalog, deps = {}) {
     if (body.length > action.maxBodyBytes) {
       return res.status(413).json({ error: "action_request_too_large" });
     }
+    let providerRequest;
+    try {
+      providerRequest = buildProviderRequest(action, req.body);
+    } catch (error) {
+      const status = error.code === "target_out_of_scope" ? 403 : 400;
+      return res.status(status).json({ error: error.code, detail: error.message, field: error.field });
+    }
     const requestHash = sha256(body);
 
     let reservation;
@@ -323,7 +337,7 @@ export function createActionExecutor(config, catalog, deps = {}) {
     res.setHeader("x-nightpay-execution-id", executionId);
 
     const providerOrigin = new URL(action.providerConfig.baseUrl).origin;
-    const target = new URL(action.path, action.providerConfig.baseUrl);
+    const target = providerRequest.url;
     if (target.origin !== providerOrigin) {
       await updateActionExecution(
         config,
@@ -337,6 +351,14 @@ export function createActionExecutor(config, catalog, deps = {}) {
       ).catch(() => {});
       return res.status(500).json({ error: "action_provider_misconfigured" });
     }
+    // Legacy actions forward the client's bytes unchanged; actions with a
+    // declared field list send only the validated, composed provider body.
+    const outbound =
+      action.method === "GET"
+        ? undefined
+        : providerRequest.passthrough && body.length
+          ? body
+          : Buffer.from(JSON.stringify(providerRequest.providerBody));
     let providerResponse;
     try {
       providerResponse = await providerFetch(target, {
@@ -346,7 +368,7 @@ export function createActionExecutor(config, catalog, deps = {}) {
           executionId,
           action.method === "GET" ? null : "application/json",
         ),
-        body: action.method === "GET" ? undefined : body,
+        body: outbound,
         redirect: "error",
         signal: AbortSignal.timeout(action.timeoutMs),
       });

@@ -225,6 +225,34 @@ function parseMasumi(env, networks, dir) {
   };
 }
 
+function parseTreasury(env, networks, enabled) {
+  // Consolidated operator fees are swept from the hot payTo wallet to this
+  // address through the normal x402 verify/settle path. Unset means the
+  // ledger still consolidates and sweeps on paper; only the on-chain leg waits.
+  const byNetwork = {};
+  for (const network of networks) {
+    const suffix = networkSuffix(network.id);
+    const raw = String(env[`X402_TREASURY_ADDRESS_${suffix}`] ?? env.X402_TREASURY_ADDRESS ?? "").trim();
+    if (!raw) continue;
+    if (!CARDANO_ADDRESS_REGEX.test(raw)) {
+      throw new ConfigError(`X402_TREASURY_ADDRESS_${suffix} must be a bech32 Cardano address`);
+    }
+    if (network.id === "cardano:mainnet" && raw.startsWith("addr_test1")) {
+      throw new ConfigError(`X402_TREASURY_ADDRESS_${suffix} must be a mainnet addr1… address`);
+    }
+    if (network.id !== "cardano:mainnet" && raw.startsWith("addr1")) {
+      throw new ConfigError(`X402_TREASURY_ADDRESS_${suffix} must be a testnet addr_test1… address`);
+    }
+    if (enabled && network.payTo && raw === network.payTo) {
+      throw new ConfigError(
+        `X402_TREASURY_ADDRESS_${suffix} equals X402_PAY_TO; a sweep to the same wallet is a no-op (record it with --record instead)`,
+      );
+    }
+    byNetwork[network.id] = raw;
+  }
+  return byNetwork;
+}
+
 /**
  * Loads and validates the gateway configuration. Required payment fields are
  * enforced only when X402_ENABLED is truthy, so `x402 doctor`/help can run on a
@@ -393,6 +421,7 @@ export function loadConfig(env = process.env) {
     actionsBanFailMode: String(env.X402_ACTIONS_BAN_FAIL_MODE ?? "closed").trim().toLowerCase() === "open"
       ? "open"
       : "closed",
+    treasuryByNetwork: parseTreasury(env, networkConfigs, enabled),
   };
 
   if (config.masumi.enabled && !["body", "url"].includes(config.masumi.commitment)) {
@@ -437,6 +466,10 @@ export function publicConfig(config) {
     actions: {
       enabled: config.actionsEnabled,
       ban_fail_mode: config.actionsBanFailMode,
+    },
+    // Addresses are intentionally not echoed here; the sweep challenge carries it.
+    fee_sweeps: {
+      networks: Object.keys(config.treasuryByNetwork),
     },
   };
 }

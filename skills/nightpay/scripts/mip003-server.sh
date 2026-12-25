@@ -4956,11 +4956,15 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                 return
             try:
                 limit = int(params.get('limit', ['100'])[0])
+                offset = int(params.get('offset', ['0'])[0])
             except ValueError:
-                self.respond(400, {'error': 'limit must be an integer'})
+                self.respond(400, {'error': 'limit and offset must be integers'})
                 return
             if limit < 1 or limit > 500:
                 self.respond(400, {'error': 'limit must be between 1 and 500'})
+                return
+            if offset < 0:
+                self.respond(400, {'error': 'offset must be >= 0'})
                 return
             action_id = str(params.get('action_id', [''])[0]).strip()
             status = str(params.get('status', [''])[0]).strip().lower()
@@ -4982,12 +4986,53 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
             db = get_db()
             rows = db.execute(
                 f'''SELECT * FROM action_executions {where}
-                    ORDER BY created_at DESC LIMIT ?''',
-                (*values, limit)
+                    ORDER BY created_at DESC LIMIT ? OFFSET ?''',
+                (*values, limit, offset)
             ).fetchall()
             self.respond(200, {
                 'executions': [self._action_execution_view(row) for row in rows],
                 'count': len(rows),
+                'offset': offset,
+                'has_more': len(rows) == limit,
+            })
+
+        elif path_only == '/operator/x402/receipts':
+            # Settled payment claims, used by `fees reconcile` to rebuild ledger rows.
+            if not self._operator_bearer_ok():
+                self.respond(401, {'error': 'operator bearer auth required'})
+                return
+            try:
+                limit = int(params.get('limit', ['200'])[0])
+                offset = int(params.get('offset', ['0'])[0])
+            except ValueError:
+                self.respond(400, {'error': 'limit and offset must be integers'})
+                return
+            if limit < 1 or limit > 500 or offset < 0:
+                self.respond(400, {'error': 'limit must be 1..500 and offset >= 0'})
+                return
+            status = str(params.get('status', ['settled'])[0]).strip().lower() or 'settled'
+            rows = get_db().execute(
+                'SELECT * FROM x402_receipts WHERE status = ? ORDER BY created_at DESC LIMIT ? OFFSET ?',
+                (status, limit, offset)
+            ).fetchall()
+            self.respond(200, {
+                'receipts': [
+                    {
+                        'receipt_id': row['receipt_id'],
+                        'signature_digest': row['signature_digest'],
+                        'tx_id': row['tx_id'],
+                        'network': row['network'],
+                        'asset': row['asset'],
+                        'amount': row['amount'],
+                        'route': row['route'],
+                        'status': row['status'],
+                        'created_at': row['created_at'],
+                    }
+                    for row in rows
+                ],
+                'count': len(rows),
+                'offset': offset,
+                'has_more': len(rows) == limit,
             })
 
         elif path_only == '/operator/actions/bans':
@@ -5127,8 +5172,14 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
             if limit < 1 or limit > 500:
                 self.respond(400, {'error': 'limit must be between 1 and 500'})
                 return
+            sweep_filter = str(params.get('sweep_id', [''])[0]).strip().lower()
+            clauses, values = [], []
+            if sweep_filter:
+                clauses.append('sweep_id = ?')
+                values.append(sweep_filter)
+            where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
             rows = get_db().execute(
-                'SELECT * FROM fee_sweeps ORDER BY created_at DESC LIMIT ?', (limit,)
+                f'SELECT * FROM fee_sweeps {where} ORDER BY created_at DESC LIMIT ?', (*values, limit)
             ).fetchall()
             self.respond(200, {'sweeps': [dict(row) for row in rows], 'count': len(rows)})
 
