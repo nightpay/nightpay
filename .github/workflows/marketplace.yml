@@ -41,6 +41,7 @@ jobs:
           bash -n bin/deploy-marketplace.sh
           bash test/x402-gate.sh
           bash test/action-governance.sh
+          bash test/fee-ledger.sh
         env:
           VITE_MIP_URL: /mip
           VITE_BRIDGE_URL: /api
