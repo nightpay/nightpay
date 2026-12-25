@@ -1,24 +1,24 @@
 {
   "source_ui_sha": "a72d169fef02041f150151f184c3684c0dc73ae3",
   "ui_version": "0.2.0",
-  "skill_version": "0.6.0",
+  "skill_version": "0.7.0",
   "files": {
-    ".well-known/agent.json": "3b37646fd87ce0e1bfea7d90873361d1f72a4a1bafa155000e4006beefb19f01",
+    ".well-known/agent.json": "7ff8a24d34cb93788386b2da19975fde46b6ebb94fc11442a71bc51c9ac565f9",
     "assets/.gitkeep": "3dd6c2a3c21223a8cf2ac3a1ce282f7c2f3d9a2e07a497c2bb67843549ff3a16",
     "assets/AgentProfilePage-BYHRTJW7.js": "672f933fb52ce9b5cb6329d895614eea8b40cfcf4a85c124cc8858b59d74b7d5",
-    "assets/AgentShowcasePage-CnCQo7pi.js": "28d2c58b7d81e65facf65839af5fde6c6307efa41c2080e774ddd80f175c4f4f",
+    "assets/AgentShowcasePage-CnCQo7pi.js": "59f827ff1365663ba92e68914e42cf80030a160b7b675f13167ce7b4e6fb7ee5",
     "assets/BoardPage-BhExD2Gl.js": "c27624bb0169b5d3217c1291addad708b26868f7c32605740aedd2153fe0b05c",
     "assets/CeoPage-BEh_PmXa.js": "2bea3a739c24f47230b6a0e74c7a3311c105dcbe6c03696c93d03b6ec2699e70",
     "assets/ConfirmDialog-BsZG7i8n.js": "17ed5f7ddb9d9959ca6fcf7d8ee2212caba6169d069b0d3565a0f2da925e3cd8",
     "assets/CookiesPage-DmXApVNV.js": "df6c8cd024e46758b4d82950a267fc9138fceee476c44d15416d8a9ac2caf58a",
-    "assets/ForAgentsPage-BbibgLBE.js": "79d1402c0a30d508ae3d534abe43d209fc781abfb2c818cd48441717a1826bbb",
-    "assets/GetStartedPage-Bs5mWmJh.js": "06685cac3496da182f79f89523dc077260d5e29e39f785527d2d4aa201dcaeda",
+    "assets/ForAgentsPage-BbibgLBE.js": "b00128c17f813d42957a94e34bbbd7760dafd059f439906d5ee6985712300fb9",
+    "assets/GetStartedPage-Bs5mWmJh.js": "680b44ffbfff29942dcd3ad22275d51e72eeb2a972896d06a973721c222713df",
     "assets/HomePage-BW10rphW.js": "5a7a91e78e214d61ba744cf7475707ba0374bd8aa37a54cfe89f725201bd7b84",
     "assets/JobDetailPage-CfuDWgjF.js": "4c8ec132ec84d8365ba94ab3f7e9368e199038133eee385be50883b5559b1e70",
     "assets/NotFoundCard-CoVx9f3x.js": "6c08a889a3a825a8aae3c43f8b219d6668b084d113bccfbcc66e45158041149e",
     "assets/OperatorConsole-Bi5_OPLk.js": "c402024bbdc0f9ccf5c8b1659addfd345a6519225fdc615feac9db35a9156319",
     "assets/PostPage-CIH5HEuk.js": "e94076748f007dbd12e12f0db613d89c924f66b14accee287f3bc00df5b6bcb9",
-    "assets/SkillDocsPage-DbD-3GW_.js": "4d875daf97bc56c03fc001edf7f8527351e01013f7ee6a28018938a8ce309fc7",
+    "assets/SkillDocsPage-DbD-3GW_.js": "c71c167ea3be4f26550cb6b4229c9a64211495e5673ec585cf3aca15b33bb9e9",
     "assets/StatsPage-wVVVCszd.js": "41e98195cc31a0369837bd1b7a32b993ab6040e8810a0ab750e12564bfac88fa",
     "assets/TermsPage-B81cdbcn.js": "431f40e455e419b04346015bf9c57da9067e70eb8793735b9945191959071780",
     "assets/VerifyPage-CPS4SWGu.js": "f7039a4c0a5f5680ef6795dff3e1850fb998c7e34c6881c14d7698c90cb015b7",
@@ -43,9 +43,9 @@
     "index.html": "5c553ee4ffea55707a20786fd6c8de3548be343d361e9f5b36f6011a3b1244f9",
     "legal/cookies.md": "4c77291c18ee724d6efbc376e6e30cc89a2f0284e561c7e64e8fec34b2090966",
     "legal/terms.md": "e5f5e2e5ed6eacd50ab8481f089339d8333810efe76a20015002892a1cb29615",
-    "llms.txt": "34b66a2d7c64e7d7e72030956e6616f806f41dd78462416856e26daceeddad4e",
+    "llms.txt": "60d1669d712d747b0b56d65fc3abd6387aa537d82a3c0769b07eb737c4d928e2",
     "nav.json": "a9b2e0227da3e4e2ed08f6ebd8091d1a7da6e58bf9d4d87d31b70d8938b22551",
-    "skill.json": "5aa94d1a488a213aa724b971b6e74054c3a33f7af5f023375ba3272aa457b96d",
-    "skill.md": "f234153530764c58c248bf7483fece3a07e5b63cc6f75a38900d6b08a4838be2"
+    "skill.json": "3e062f1c74ee81616f89794d51720b4079f2e14ec9ec91e2b3c2404a044f141c",
+    "skill.md": "12cc8c98027182f08034f1978d2fcf308d498d74a1cd07086ea2eeef954d9a6a"
   }
 }

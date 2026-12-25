@@ -43,6 +43,9 @@ jobs:
           bash test/action-governance.sh
           bash test/fee-ledger.sh
           bash test/fees-cli.sh
+          bash test/ops-services.sh
+          bash test/load-quick.sh
+          python test/e2e-flows.py
         env:
           VITE_MIP_URL: /mip
           VITE_BRIDGE_URL: /api

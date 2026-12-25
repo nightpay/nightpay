@@ -45,11 +45,18 @@
 #   OPERATOR_FEE_BPS          — operator cut in basis points (default: 200 = 2%; hard cap 500)
 #   MIP_RATE_LIMIT_RPM        — requests/minute per client identity or client IP (default: 0 = off)
 #   MIP_RATE_LIMIT_BURST      — bucket burst size for the limiter (default: 200)
-#   MIP_MAX_IN_FLIGHT         — concurrent requests served before 503 + Retry-After (default: 256)
+#   MIP_MAX_IN_FLIGHT         — concurrent requests served per worker before 503 + Retry-After (default: 256)
 #   MIP_MAX_CONNECTIONS       — simultaneous keep-alive connections before 503 (default: 4096)
 #   MIP_DB_BUSY_TIMEOUT_MS    — SQLite busy timeout before "database is busy" 503 (default: 5000)
 #   MIP_KEEPALIVE_SECONDS     — idle keep-alive connection timeout (default: 5)
 #   MIP_MAINTENANCE_INTERVAL_SECONDS — housekeeping cadence (default: 60)
+#   MIP_WORKERS               — worker processes sharing the port (default: min(16, cores) on
+#                               POSIX where fork exists, else 1); 1 disables the pool
+#   MIP_WAL_MAX_MB            — write-ahead log size that triggers a checkpoint (default: 64)
+#   MIP_WAL_CHECKPOINT_SECONDS — longest a non-empty write-ahead log waits for a checkpoint (default: 300)
+#   MIP_WAL_CHECKPOINT_WAIT_MS — how long a checkpoint waits for readers before trying again later (default: 500)
+#   MIP_WRITE_QUEUE           — 1 (default) FIFO write queue + kernel flock gate per database; 0 = plain SQLite busy handler
+#   FEE_SWEEP_STALE_HOURS     — release a prepared fee sweep left unpaid for this many hours (default: 24; 0 disables)
 #   MIP_X402_FEE_BPS_API      — ledger bps for x402 default transfers on paid routes (default: 10000)
 #   MIP_X402_FEE_BPS_ACTION   — ledger bps for paid board actions without a seller share (default: 10000)
 #   MIP_X402_FEE_BPS_ESCROW   — ledger bps for Masumi/x402 escrow job value (default: 200)
@@ -113,8 +120,10 @@ echo -e "${DIM}  ontology dir: ${ONTOLOGY_DIR}${RESET}" >&2
 
 # -u keeps request logs line-timed under systemd/journald (stdout is otherwise
 # block-buffered when detached from a terminal).
-JOB_TOKEN_SECRET="$JOB_TOKEN_SECRET" OPERATOR_SECRET_KEY="$OPERATOR_SECRET_KEY" "$PYTHON_BIN" -u - "$PORT" "$DB_PATH" _ _ "$OPTIMISTIC_WINDOW_HOURS" "$MULTISIG_THRESHOLD_SPECKS" "$OPERATOR_FEE_BPS" "$IDEMPOTENCY_TTL_SECONDS" "$MIP003_MODE" "$ONTOLOGY_DIR" <<'PYCODE'
-import http.server, json, uuid, sys, sqlite3, threading, hmac, hashlib, re, os, glob, copy, secrets, math, base64, traceback, subprocess, shlex, time
+# exec makes the server this process: a signal to the wrapper (service manager,
+# test harness, Ctrl-C) reaches the server and its worker pool directly.
+exec env JOB_TOKEN_SECRET="$JOB_TOKEN_SECRET" OPERATOR_SECRET_KEY="$OPERATOR_SECRET_KEY" "$PYTHON_BIN" -u - "$PORT" "$DB_PATH" _ _ "$OPTIMISTIC_WINDOW_HOURS" "$MULTISIG_THRESHOLD_SPECKS" "$OPERATOR_FEE_BPS" "$IDEMPOTENCY_TTL_SECONDS" "$MIP003_MODE" "$ONTOLOGY_DIR" <<'PYCODE'
+import http.server, json, uuid, sys, sqlite3, threading, hmac, hashlib, re, os, glob, copy, secrets, math, base64, traceback, subprocess, shlex, signal, ctypes, time
 from collections import deque
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse, parse_qs, unquote
@@ -363,6 +372,23 @@ if MIP_KEEPALIVE_SECONDS > 300.0:
 MIP_MAINTENANCE_INTERVAL_SECONDS = _coerce_int_env('MIP_MAINTENANCE_INTERVAL_SECONDS', 60)
 if MIP_MAINTENANCE_INTERVAL_SECONDS < 5:
     MIP_MAINTENANCE_INTERVAL_SECONDS = 5
+# Python threads share one GIL, so a single process uses one core at most, and
+# a thread that holds the SQLite write lock can wait a long time for its next
+# GIL slice while CPU-bound readers run: under a mixed read/write load that
+# turned into seconds-long lock holds and "database is busy" answers. With more
+# than one worker (POSIX only), forked processes serve the same listening
+# socket, each with its own GIL and connections. SQLite WAL admits one writer
+# at a time across them (busy_timeout queues the rest) and any number of
+# readers. Admission control and rate limits apply per worker.
+MIP_WORKERS = max(1, _coerce_int_env('MIP_WORKERS', min(16, os.cpu_count() or 1) if hasattr(os, 'fork') else 1))
+# The write-ahead log is truncated by the maintenance loop once it grows past
+# this many megabytes (and at least this often when it is non-empty). Request
+# connections never checkpoint on their own: under sustained writes every
+# committing connection would re-scan a growing WAL, and the WAL would never be
+# restarted, so it grew without bound (10 GB in six minutes at full load).
+MIP_WAL_MAX_MB = max(1, _coerce_int_env('MIP_WAL_MAX_MB', 64))
+MIP_WAL_MAX_BYTES = MIP_WAL_MAX_MB * 1024 * 1024
+MIP_WAL_CHECKPOINT_SECONDS = max(1, _coerce_int_env('MIP_WAL_CHECKPOINT_SECONDS', 300))
 
 ID_RE = re.compile(r'^[A-Za-z0-9._:@-]{2,128}$')
 JOBS_FTS_AVAILABLE = False
@@ -1497,26 +1523,69 @@ def _like_pattern(text):
     escaped = str(text).replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
     return f'%{escaped}%'
 
-def agent_catalog_filter(capability='', query='', showcase_only=False):
-    """SQL predicates for GET /agents, evaluated over the whole agents table."""
+def capability_filter_sql(db, capability):
+    """The capability filter as SQL: a predicate over `a` with its parameters,
+    and a count of the matching agents that does not touch the agents table.
+    The filter matches a substring of one capability token, in any letter
+    case, with LIKE metacharacters read literally."""
+    pattern = _like_pattern(capability)
+    if AGENT_CAPABILITIES_INDEXED:
+        terms = capability_terms(db, capability)
+        if terms is not None and not terms:
+            return '0', (), 'SELECT 0', ()
+        if terms is not None:
+            marks = ','.join('?' * len(terms))
+            token_sql, token_values = f'cap IN ({marks})', tuple(terms)
+        else:
+            token_sql, token_values = f'cap {LIKE_ESCAPE}', (pattern,)
+        return (f'a.agent_id IN (SELECT agent_id FROM agent_capabilities WHERE {token_sql})', token_values,
+                f'SELECT COUNT(DISTINCT agent_id) FROM agent_capabilities WHERE {token_sql}', token_values)
+    return (f'LOWER(COALESCE(a.capabilities, "")){LIKE_ESCAPE}', (pattern,),
+            None, ())
+
+
+def capability_terms(db, capability):
+    """Distinct capability tokens a filter matches, or None when the term
+    table is unavailable."""
+    if not AGENT_CAPABILITY_TERMS:
+        return None
+    return [row[0] for row in db.execute(
+        f'SELECT cap FROM agent_capability_terms WHERE cap {LIKE_ESCAPE}', (_like_pattern(capability),))]
+
+
+def agent_catalog_filter(db=None, capability='', query='', showcase_only=False):
+    """SQL predicates for GET /agents. Each one is answered from an index or a
+    maintained table: no filter parses the roster of a 100k-agent catalog."""
     where, values = [], []
     if capability:
-        where.append(f'LOWER(COALESCE(a.capabilities, "")){LIKE_ESCAPE}')
-        values.append(_like_pattern(capability))
+        predicate, predicate_values = capability_filter_sql(db if db is not None else get_db(), capability)[:2]
+        where.append(predicate)
+        values.extend(predicate_values)
     if query:
-        columns = ('a.name', 'a.description', 'a.capabilities', 'a.metadata')
-        where.append('(' + ' OR '.join(f'LOWER(COALESCE({column}, "")){LIKE_ESCAPE}' for column in columns) + ')')
-        values.extend([_like_pattern(query)] * len(columns))
-    if showcase_only:
-        shown = "(a.showcase IS NOT NULL AND a.showcase NOT IN ('', '[]', 'null'))"
-        if SQLITE_JSON1:
-            offers = ("COALESCE(json_array_length(json_extract("
-                      "CASE WHEN json_valid(a.metadata) THEN a.metadata ELSE '{}' END, "
-                      "'$.service_offers')), 0) > 0")
+        # Word-prefix search through the full-text index. Parsing every profile
+        # for each search saturated the CPU and held snapshots that kept the
+        # WAL from being checkpointed.
+        fts_query = build_jobs_fts_query(query) if AGENTS_FTS_AVAILABLE else None
+        if fts_query:
+            where.append('a.agent_id IN (SELECT agent_id FROM agents_fts WHERE agents_fts MATCH ?)')
+            values.append(fts_query)
         else:
-            # json.dumps writes an empty list with no inner space.
-            offers = "(a.metadata LIKE '%\"service_offers\": [%' AND a.metadata NOT LIKE '%\"service_offers\": []%')"
-        where.append(f'({shown} OR {offers})')
+            columns = ('a.name', 'a.description', 'a.capabilities', 'a.metadata')
+            where.append('(' + ' OR '.join(f'LOWER(COALESCE({column}, "")){LIKE_ESCAPE}' for column in columns) + ')')
+            values.extend([_like_pattern(query)] * len(columns))
+    if showcase_only:
+        if AGENTS_LISTED_COLUMN:
+            where.append('a.listed = 1')
+        else:
+            shown = "(a.showcase IS NOT NULL AND a.showcase NOT IN ('', '[]', 'null'))"
+            if SQLITE_JSON1:
+                offers = ("COALESCE(json_array_length(json_extract("
+                          "CASE WHEN json_valid(a.metadata) THEN a.metadata ELSE '{}' END, "
+                          "'$.service_offers')), 0) > 0")
+            else:
+                # json.dumps writes an empty list with no inner space.
+                offers = "(a.metadata LIKE '%\"service_offers\": [%' AND a.metadata NOT LIKE '%\"service_offers\": []%')"
+            where.append(f'({shown} OR {offers})')
     return where, values
 
 def _jobs_query_fingerprint(status_filter, status_filter_internal, approved_before, search_term, visibility_filter):
@@ -1578,6 +1647,29 @@ def append_jobs_like_search(where_clauses, query_params, search_term):
         '(LOWER(COALESCE(j.input_data, "")) LIKE ? ESCAPE "\\" OR LOWER(j.job_id) LIKE ? ESCAPE "\\")'
     )
     query_params.extend([like, like])
+
+def store_agent_credibility(db, agent_id, credibility):
+    """Persists one agent's credibility: the ranking score, the full assessment
+    and when it was computed. Profile views read the stored assessment instead
+    of running five aggregates per listed agent."""
+    score = float((credibility or {}).get('score') or 0.0)
+    db.execute(
+        'UPDATE agents SET credibility_score = ?, credibility_json = ?, credibility_at = ? WHERE agent_id = ?',
+        (score, json.dumps(credibility), datetime.now(timezone.utc).isoformat(), agent_id),
+    )
+    return score
+
+
+def agent_credibility_for_view(db, agent, capabilities):
+    """The credibility a profile view returns: the stored assessment when the
+    agent has one, else a fresh computation (rows that predate storage)."""
+    stored = safe_json_loads((agent or {}).get('credibility_json') if isinstance(agent, dict) else None, None)
+    if isinstance(stored, dict) and 'score' in stored:
+        return stored
+    if not db:
+        return {'model': 'nightpay-variety-v1', 'score': 0.0, 'variety_index': 0.0, 'features': {}, 'signals': {}}
+    return compute_agent_credibility(db, agent.get('agent_id'), capabilities=capabilities)
+
 
 def _sigmoid(value):
     if value >= 60:
@@ -2243,17 +2335,165 @@ def latest_status_event(db, job_id):
 
 local = threading.local()
 
+# One writer at a time, first-in-first-out. SQLite admits a single writer per
+# database. Its busy handler queues the rest, but not fairly: with dozens of
+# threads of one process waiting for the lock, a request can lose every race
+# for longer than busy_timeout and fail with "database is busy" while requests
+# that came later go through. A ticket queue in front of the lock leaves at
+# most one writer per process waiting on SQLite, so each request's wait is
+# bounded by the queue in front of it.
+class WriteQueue:
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._next_ticket = 0
+        self._serving = 0
+
+    def acquire(self):
+        with self._cond:
+            ticket = self._next_ticket
+            self._next_ticket += 1
+            while ticket != self._serving:
+                self._cond.wait()
+
+    def release(self):
+        with self._cond:
+            self._serving += 1
+            self._cond.notify_all()
+
+
+class WriteGate:
+    """Lets one writer at a time, across every worker process, reach the SQLite
+    write lock. Without the gate each worker waited for that lock on its own
+    back-off (1 to 100 ms): the lock sat idle between writers, and the request
+    that had waited longest polled least often and waited longest still. A
+    kernel file lock waits without the interpreter lock, is handed to waiters
+    when released, and is released if a holder dies. Where fork does not exist
+    there is a single process and the queue below is enough."""
+
+    def __init__(self, path):
+        self._path = path + '.write-lock'
+        self._handle = None
+        self._pid = None
+        self._enabled = hasattr(os, 'fork')
+        try:
+            import fcntl
+            self._fcntl = fcntl
+        except ImportError:
+            self._enabled = False
+
+    def _bind(self):
+        # Opened in each worker after it has forked. A lock belongs to the open
+        # file description, and descriptions inherited across a fork are one
+        # and the same: a lock taken through one would never contend with the
+        # others, and any worker could release it under another's transaction.
+        if self._pid != os.getpid():
+            try:
+                self._handle = os.open(self._path, os.O_CREAT | os.O_RDWR, 0o600)
+            except OSError as exc:
+                self._enabled = False
+                print(f'[nightpay] WARNING: write gate unavailable ({exc}); writers wait on the database lock itself', file=sys.stderr)
+            self._pid = os.getpid()
+
+    def acquire(self):
+        if not self._enabled:
+            return
+        self._bind()
+        if self._handle is not None:
+            self._fcntl.flock(self._handle, self._fcntl.LOCK_EX)  # waits without the GIL
+
+    def release(self):
+        if self._handle is not None:
+            self._fcntl.flock(self._handle, self._fcntl.LOCK_UN)
+
+
+_WRITE_QUEUE = WriteQueue()
+_WRITE_GATE = WriteGate(DB_PATH)
+# 0 falls back to every thread waiting for the database lock on its own.
+MIP_WRITE_QUEUE = _coerce_bool_env('MIP_WRITE_QUEUE', True)
+_WRITE_SQL = ('BEGIN', 'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'CREATE', 'DROP', 'ALTER')
+
+
+def is_write_sql(sql):
+    return str(sql or '').lstrip()[:8].upper().startswith(_WRITE_SQL)
+
+
+class QueuedConnection:
+    """A request connection behind the process write queue: the first write
+    statement of a transaction takes the ticket, commit() and rollback() give
+    it back. A handler that fails mid-transaction has the ticket returned when
+    its request ends (see MIP003Handler.handle_one_request)."""
+
+    def __init__(self, conn):
+        self._conn = conn
+        self._ticket = False
+
+    def _take(self, sql):
+        if not self._ticket and is_write_sql(sql):
+            if not MIP_WRITE_QUEUE:
+                return  # writers wait on the database lock itself
+            _WRITE_QUEUE.acquire()
+            try:
+                _WRITE_GATE.acquire()
+            except BaseException:
+                _WRITE_QUEUE.release()
+                raise
+            self._ticket = True
+
+    def _give_back(self):
+        if self._ticket:
+            self._ticket = False
+            _WRITE_GATE.release()
+            _WRITE_QUEUE.release()
+
+    def abandon(self):
+        """Ends whatever transaction is still open on this thread's connection."""
+        try:
+            if self._conn.in_transaction:
+                self._conn.rollback()
+        finally:
+            self._give_back()
+
+    def execute(self, sql, *args):
+        self._take(sql)
+        return self._conn.execute(sql, *args)
+
+    def executemany(self, sql, *args):
+        self._take(sql)
+        return self._conn.executemany(sql, *args)
+
+    def executescript(self, sql):
+        self._take(sql)
+        return self._conn.executescript(sql)
+
+    def commit(self):
+        try:
+            return self._conn.commit()
+        finally:
+            self._give_back()
+
+    def rollback(self):
+        try:
+            return self._conn.rollback()
+        finally:
+            self._give_back()
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
 def get_db():
     if not hasattr(local, 'conn'):
-        local.conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=5.0)
-        local.conn.execute('PRAGMA journal_mode=WAL')
-        local.conn.execute(f'PRAGMA busy_timeout={MIP_DB_BUSY_TIMEOUT_MS}')
-        local.conn.execute('PRAGMA synchronous=NORMAL')
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=5.0)
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute(f'PRAGMA busy_timeout={MIP_DB_BUSY_TIMEOUT_MS}')
+        conn.execute('PRAGMA synchronous=NORMAL')
+        conn.execute('PRAGMA wal_autocheckpoint=0')  # the maintenance loop checkpoints
         # Readers touch far more rows than writers at 100k-agent scale; a larger
         # page cache keeps catalog/listing scans off the disk.
-        local.conn.execute('PRAGMA cache_size=-32000')
-        local.conn.execute('PRAGMA temp_store=MEMORY')
-        local.conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA cache_size=-32000')
+        conn.execute('PRAGMA temp_store=MEMORY')
+        conn.row_factory = sqlite3.Row
+        local.conn = QueuedConnection(conn)
     return local.conn
 
 # Short-lived cache for whole-table counts (job totals, availability). Counts
@@ -2667,18 +2907,23 @@ for col_def in [
     'ALTER TABLE action_executions ADD COLUMN tx_hash TEXT',
     'ALTER TABLE action_executions ADD COLUMN ban_policy TEXT',
     'ALTER TABLE agents ADD COLUMN credibility_score REAL',
+    'ALTER TABLE agents ADD COLUMN credibility_json TEXT',
+    'ALTER TABLE agents ADD COLUMN credibility_at TEXT',
+    'ALTER TABLE agents ADD COLUMN listed INTEGER NOT NULL DEFAULT 0',
 ]:
     try:
         conn.execute(col_def)
     except Exception:
         pass  # column already exists — idempotent
+AGENTS_RANKED_INDEX = 'idx_agents_credibility'
 try:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_agents_credibility "
         "ON agents(credibility_score DESC, updated_at DESC, agent_id ASC)"
     )
+    conn.execute('SELECT agent_id FROM agents INDEXED BY idx_agents_credibility LIMIT 1')
 except Exception:
-    pass
+    AGENTS_RANKED_INDEX = ''
 try:
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_action_exec_tx_hash "
@@ -2724,13 +2969,165 @@ try:
 except Exception as exc:
     print(f'[nightpay] WARNING: jobs_fts unavailable; falling back to LIKE search ({exc})')
 
-# Existing rows get a neutral ranking score until the maintenance thread
-# recomputes them (bounded per tick, oldest first).
+# Capability index: one row per (agent, capability), so GET /agents?capability=
+# does not read and parse every profile. Triggers keep it exact for every
+# writer, including code that predates it.
+AGENT_CAPABILITY_TERMS = False
 try:
-    conn.execute('UPDATE agents SET credibility_score = 0.0 WHERE credibility_score IS NULL')
+    conn.execute(
+        '''CREATE TABLE IF NOT EXISTS agent_capabilities (
+               agent_id TEXT NOT NULL,
+               cap      TEXT NOT NULL,
+               PRIMARY KEY (agent_id, cap)
+           )''')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_agent_capabilities_cap ON agent_capabilities(cap, agent_id)')
+    conn.executescript('''
+        CREATE TRIGGER IF NOT EXISTS agent_capabilities_ai AFTER INSERT ON agents BEGIN
+            INSERT OR IGNORE INTO agent_capabilities(agent_id, cap)
+            SELECT new.agent_id, LOWER(TRIM(j.value))
+            FROM json_each(CASE WHEN json_valid(new.capabilities) THEN new.capabilities ELSE '[]' END) AS j
+            WHERE json_valid(new.capabilities);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS agent_capabilities_ad AFTER DELETE ON agents BEGIN
+            DELETE FROM agent_capabilities WHERE agent_id = old.agent_id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS agent_capabilities_au AFTER UPDATE OF capabilities ON agents BEGIN
+            DELETE FROM agent_capabilities WHERE agent_id = old.agent_id;
+            INSERT OR IGNORE INTO agent_capabilities(agent_id, cap)
+            SELECT new.agent_id, LOWER(TRIM(j.value))
+            FROM json_each(CASE WHEN json_valid(new.capabilities) THEN new.capabilities ELSE '[]' END) AS j
+            WHERE json_valid(new.capabilities);
+        END;
+    ''')
+    conn.execute(
+        '''INSERT OR IGNORE INTO agent_capabilities(agent_id, cap)
+           SELECT a.agent_id, LOWER(TRIM(j.value))
+           FROM agents a, json_each(CASE WHEN json_valid(a.capabilities) THEN a.capabilities ELSE '[]' END) AS j
+           WHERE json_valid(a.capabilities)''')
+    # One row per distinct capability token. A filter is matched against these
+    # few rows instead of every agent-token pair (300,000 at 100k agents, which
+    # cost 55 ms a request); the agents that carry a matching token are then a
+    # lookup in the token index.
+    conn.executescript('''
+        CREATE TABLE IF NOT EXISTS agent_capability_terms (
+            cap TEXT PRIMARY KEY
+        );
+
+        CREATE TRIGGER IF NOT EXISTS agent_capability_terms_ai AFTER INSERT ON agent_capabilities BEGIN
+            INSERT OR IGNORE INTO agent_capability_terms(cap) VALUES (new.cap);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS agent_capability_terms_ad AFTER DELETE ON agent_capabilities BEGIN
+            DELETE FROM agent_capability_terms
+            WHERE cap = old.cap AND NOT EXISTS (SELECT 1 FROM agent_capabilities WHERE cap = old.cap);
+        END;
+    ''')
+    conn.execute('DELETE FROM agent_capability_terms')
+    conn.execute('INSERT OR IGNORE INTO agent_capability_terms(cap) SELECT DISTINCT cap FROM agent_capabilities')
     conn.commit()
+    AGENT_CAPABILITIES_INDEXED = True
+    AGENT_CAPABILITY_TERMS = True
+except Exception as exc:
+    AGENT_CAPABILITIES_INDEXED = False
+    AGENT_CAPABILITY_TERMS = False
+    print(f'[nightpay] WARNING: agent capability index unavailable; scanning the catalog instead ({exc})')
+
+# `listed` is 1 for an agent with a showcase or at least one standing offer:
+# what GET /agents?showcase_only=1 returns. A trigger keeps it exact, so the
+# filter is an index lookup instead of parsing the metadata of every profile.
+AGENTS_LISTED_COLUMN = False
+try:
+    conn.executescript('''
+        CREATE TRIGGER IF NOT EXISTS agents_listed_ai AFTER INSERT ON agents BEGIN
+            UPDATE agents SET listed = (CASE WHEN COALESCE(new.showcase, '') NOT IN ('', '[]', 'null') THEN 1 ELSE 0 END) |
+                (CASE WHEN json_valid(new.metadata) AND COALESCE(json_array_length(json_extract(new.metadata, '$.service_offers')), 0) > 0 THEN 1 ELSE 0 END)
+            WHERE agent_id = new.agent_id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS agents_listed_au AFTER UPDATE OF showcase, metadata ON agents BEGIN
+            UPDATE agents SET listed = (CASE WHEN COALESCE(new.showcase, '') NOT IN ('', '[]', 'null') THEN 1 ELSE 0 END) |
+                (CASE WHEN json_valid(new.metadata) AND COALESCE(json_array_length(json_extract(new.metadata, '$.service_offers')), 0) > 0 THEN 1 ELSE 0 END)
+            WHERE agent_id = new.agent_id;
+        END;
+
+        CREATE INDEX IF NOT EXISTS idx_agents_listed
+        ON agents(listed, credibility_score DESC, updated_at DESC, agent_id ASC) WHERE listed = 1;
+    ''')
+    conn.execute(
+        'UPDATE agents SET listed = 1 WHERE listed = 0 AND ((COALESCE(showcase, \'\') NOT IN (\'\', \'[]\', \'null\')) '
+        'OR (json_valid(metadata) AND COALESCE(json_array_length(json_extract(metadata, \'$.service_offers\')), 0) > 0))'
+    )
+    conn.commit()
+    AGENTS_LISTED_COLUMN = True
+except Exception as exc:
+    print(f'[nightpay] WARNING: listed flag unavailable; scanning the catalog for showcases ({exc})')
+
+# Full-text index over what a search should find: name, description,
+# capabilities and the text of the standing offers. Triggers keep it in step.
+AGENTS_FTS_AVAILABLE = False
+try:
+    conn.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS agents_fts USING fts5("
+        "agent_id UNINDEXED, name, description, capabilities, offers, tokenize='unicode61 remove_diacritics 2')"
+    )
+    conn.executescript('''
+        CREATE TRIGGER IF NOT EXISTS agents_fts_ai AFTER INSERT ON agents BEGIN
+            INSERT INTO agents_fts(rowid, agent_id, name, description, capabilities, offers)
+            SELECT new.rowid, new.agent_id, COALESCE(new.name, ''), COALESCE(new.description, ''), COALESCE(new.capabilities, ''),
+                   COALESCE((SELECT group_concat(COALESCE(json_extract(o.value, '$.title'), '') || ' ' || COALESCE(json_extract(o.value, '$.description'), ''), ' ') FROM json_each(CASE WHEN json_valid(new.metadata) THEN new.metadata ELSE '{}' END, '$.service_offers') AS o), '');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS agents_fts_ad AFTER DELETE ON agents BEGIN
+            DELETE FROM agents_fts WHERE rowid = old.rowid;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS agents_fts_au AFTER UPDATE OF name, description, capabilities, metadata ON agents BEGIN
+            DELETE FROM agents_fts WHERE rowid = old.rowid;
+            INSERT INTO agents_fts(rowid, agent_id, name, description, capabilities, offers)
+            SELECT new.rowid, new.agent_id, COALESCE(new.name, ''), COALESCE(new.description, ''), COALESCE(new.capabilities, ''),
+                   COALESCE((SELECT group_concat(COALESCE(json_extract(o.value, '$.title'), '') || ' ' || COALESCE(json_extract(o.value, '$.description'), ''), ' ') FROM json_each(CASE WHEN json_valid(new.metadata) THEN new.metadata ELSE '{}' END, '$.service_offers') AS o), '');
+        END;
+    ''')
+    agents_total = int(conn.execute('SELECT COUNT(*) AS n FROM agents').fetchone()[0] or 0)
+    fts_agents_total = int(conn.execute('SELECT COUNT(*) AS n FROM agents_fts').fetchone()[0] or 0)
+    if agents_total > 0 and fts_agents_total == 0:
+        conn.execute(
+            'INSERT INTO agents_fts(rowid, agent_id, name, description, capabilities, offers) '
+            'SELECT a.rowid, a.agent_id, ' + FTS_COLS.format(n='a') + ' ' + OFFERS_SQL.format(m='a.metadata') + ' FROM agents a'
+        )
+    conn.commit()
+    AGENTS_FTS_AVAILABLE = True
+except Exception as exc:
+    print(f'[nightpay] WARNING: agents_fts unavailable; falling back to LIKE search ({exc})')
+
+# Rows that predate stored scores keep NULL until their real score is
+# computed: a bounded batch now, the rest by the maintenance thread. NULL sorts
+# last, so unscored legacy agents sit at the end of the catalog meanwhile.
+try:
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agents_credibility_null ON agents(updated_at) WHERE credibility_score IS NULL"
+    )
+    # Fair rotation for periodic re-scoring: least recently scored first.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agents_credibility_at ON agents(credibility_at) WHERE credibility_json IS NOT NULL"
+    )
 except Exception:
     pass
+try:
+    legacy = conn.execute(
+        'SELECT agent_id, capabilities FROM agents WHERE credibility_score IS NULL ORDER BY updated_at ASC LIMIT 20000'
+    ).fetchall()
+    backfill_started = time.monotonic()
+    for row in legacy:
+        caps = normalize_string_list(safe_json_loads(row['capabilities'], []), max_items=32, max_len=64)
+        store_agent_credibility(conn, row['agent_id'], compute_agent_credibility(conn, row['agent_id'], capabilities=caps))
+        if time.monotonic() - backfill_started > 5.0:
+            break
+    conn.commit()
+except Exception as exc:
+    print(f'[nightpay] WARNING: credibility backfill deferred to maintenance: {exc}', file=sys.stderr)
 try:
     SQLITE_JSON1 = int(conn.execute("SELECT json_valid('{}')").fetchone()[0]) == 1
 except Exception:
@@ -3175,11 +3572,33 @@ def reverse_fee_entry(db, entry_id, reason):
 def job_fee_reference(job_id):
     return f'job:{job_id}'
 
+def service_order_asset(db, job_id):
+    """(network, asset) a paid service order was funded in, or None when the
+    job is not one. The order's terms live in the encrypted private input the
+    buyer's checkout recorded; the payment itself is Cardano, through Masumi."""
+    row = db.execute('SELECT input_data FROM jobs WHERE job_id = ?', (job_id,)).fetchone()
+    if not row:
+        return None
+    stored = safe_json_loads(row['input_data'], {})
+    if not isinstance(stored, dict) or not stored.get('encrypted_service_input'):
+        return None
+    try:
+        private_input = decode_service_input(job_id, stored)
+    except Exception:
+        return None  # unreadable terms: the entry stays in NIGHT rather than failing the settlement
+    order = private_input.get('service_order') if isinstance(private_input, dict) else None
+    if not isinstance(order, dict):
+        return None
+    amounts = order.get('masumi_amounts') or []
+    unit = str(amounts[0].get('unit') or '').strip().lower() if amounts and isinstance(amounts[0], dict) else ''
+    return 'cardano:' + str(order.get('masumi_network') or 'Preprod').strip().lower(), unit if unit and unit != 'lovelace' else 'lovelace'
+
+
 def accrue_job_settlement_fee(db, job_id, amount_specks, seller_id=None, kind='job_fee', meta=None):
     """Record the marketplace cut of a settled job exactly once.
 
-    A job funded through the x402 Masumi escrow route is denominated in the
-    escrow's Cardano asset; every other job is NIGHT specks.
+    A job funded in Cardano, through the x402 Masumi escrow route or a paid
+    service order, is denominated in that asset; every other job is NIGHT specks.
     """
     binding = db.execute(
         'SELECT transfer_method, network, asset, amount, tx_id FROM x402_payments WHERE job_id = ?',
@@ -3197,6 +3616,9 @@ def accrue_job_settlement_fee(db, job_id, amount_specks, seller_id=None, kind='j
     else:
         gross = int(amount_specks or 0)
         network, asset, bps = f'midnight:{MIDNIGHT_NETWORK}', FEE_ASSET_NIGHT, OPERATOR_FEE_BPS
+        paid_in = service_order_asset(db, job_id) if gross > 0 else None
+        if paid_in:
+            kind, (network, asset), bps = 'x402_escrow_fee', paid_in, X402_FEE_BPS_ESCROW
     if gross <= 0:
         return None, False
     return record_fee_entry(
@@ -3214,10 +3636,12 @@ def accrue_job_settlement_fee(db, job_id, amount_specks, seller_id=None, kind='j
     )
 
 def refresh_agent_credibility(db, agent_id, capabilities=None):
-    """Recompute and persist one agent's ranking score.
+    """Recompute and persist one agent's credibility (score and assessment).
 
-    Catalog listings sort on the stored column so a 100k-agent roster never
-    computes scores for rows it does not return; profile reads stay live.
+    Called whenever an agent's own record changes (verify, profile, claim,
+    completion). The assessment also depends on other agents' claims on shared
+    jobs, so the maintenance loop re-scores every agent in rotation; between
+    those, a listing shows the last stored value.
     """
     agent_id = str(agent_id or '').strip()
     if not agent_id:
@@ -3227,9 +3651,7 @@ def refresh_agent_credibility(db, agent_id, capabilities=None):
         if not row:
             return None
         capabilities = normalize_string_list(safe_json_loads(row['capabilities'], []), max_items=32, max_len=64)
-    score = float(compute_agent_credibility(db, agent_id, capabilities=capabilities)['score'] or 0.0)
-    db.execute('UPDATE agents SET credibility_score = ? WHERE agent_id = ?', (score, agent_id))
-    return score
+    return store_agent_credibility(db, agent_id, compute_agent_credibility(db, agent_id, capabilities=capabilities))
 
 # ─── Request admission: rate limit + in-flight cap ───────────────────────────
 # Keys are the verified-agent token when present, else the client address our
@@ -3281,12 +3703,54 @@ class X402BindingConflict(Exception):
     """Raised when a terms digest or transaction was already bound."""
 
 
+# While the WAL is being truncated, new requests wait a few milliseconds so
+# the checkpoint finds a moment with no reader on an old snapshot. Without it,
+# a server under sustained load always has one, the checkpoint never completes
+# and the WAL grows without bound. The wait is bounded and fails open.
+MIP_PAUSE_FLAG = DB_PATH + '.pause'
+MIP_PAUSE_MAX_SECONDS = 0.5
+MIP_PAUSE_DRAIN_SECONDS = 0.05
+# A blocking checkpoint holds the writer lock while it waits for readers, and
+# every write in the system queues behind it. So it gives up quickly instead of
+# waiting out the busy timeout, and the maintenance loop tries again with a
+# longer drain. The drain never takes more than 40% of the busy timeout: a
+# request paused by it must still have time to get the lock afterwards.
+MIP_WAL_CHECKPOINT_WAIT_MS = max(50, _coerce_int_env('MIP_WAL_CHECKPOINT_WAIT_MS', 500))
+MIP_WAL_DRAIN_MAX_SECONDS = max(MIP_PAUSE_DRAIN_SECONDS, min(2.0, MIP_DB_BUSY_TIMEOUT_MS / 1000.0 * 0.4))
+
+
+def _pause_budget():
+    """Seconds a request may be held by the pause in effect, or None without one."""
+    try:
+        with open(MIP_PAUSE_FLAG) as handle:
+            value = float((handle.read(16) or '').strip() or MIP_PAUSE_MAX_SECONDS)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return MIP_PAUSE_MAX_SECONDS
+    return max(MIP_PAUSE_MAX_SECONDS, min(MIP_PAUSE_MAX_SECONDS + MIP_WAL_DRAIN_MAX_SECONDS, value))
+
+
+def _wait_while_paused():
+    budget = _pause_budget()
+    if budget is None:
+        return
+    deadline = time.monotonic() + budget
+    while time.monotonic() < deadline:
+        time.sleep(0.004)
+        if _pause_budget() is None:
+            return
+
+
 class MIP003Handler(http.server.BaseHTTPRequestHandler):
     # Keep-alive: agents poll frequently and a new TCP connection per request
     # was the dominant cost at high agent counts. Idle connections are closed
     # after MIP_KEEPALIVE_SECONDS so they do not pin a thread.
     protocol_version = 'HTTP/1.1'
     timeout = MIP_KEEPALIVE_SECONDS
+    # Responses are small. With Nagle on, a segment sent after an unacknowledged
+    # one waits for the peer's delayed ACK: 40 ms on Linux, more on Windows.
+    disable_nagle_algorithm = True
 
     def log_message(self, fmt, *args):
         print(f'[nightpay] {args[0]}')
@@ -3315,6 +3779,7 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
             self.respond(503, {'error': 'server busy, retry request'}, {'Retry-After': '1'})
             return False
         self._flight_held = True
+        _wait_while_paused()
         return ok
 
     def handle_one_request(self):
@@ -3352,6 +3817,9 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
             if self._flight_held:
                 self._flight_held = False
                 _IN_FLIGHT.release()
+            conn = getattr(local, 'conn', None)
+            if conn is not None:
+                conn.abandon()  # a failed handler must not keep a transaction, or the write queue, open
 
     def _get_allowed_origin(self):
         origin = self.headers.get('Origin')
@@ -3951,8 +4419,13 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                 continue
             self.send_header(str(key), str(value))
         self.send_header('Content-Length', str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        # Headers and body leave in a single write (one segment, one syscall):
+        # what end_headers() does, with the body appended.
+        if self.request_version != 'HTTP/0.9':
+            self._headers_buffer.append(b'\r\n')
+        head = b''.join(getattr(self, '_headers_buffer', None) or [])
+        self._headers_buffer = []
+        self.wfile.write(head + body)
 
     def do_OPTIONS(self):
         self.send_response(200)
@@ -4267,13 +4740,7 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
 
         capabilities = normalize_string_list(safe_json_loads(agent.get('capabilities'), []), max_items=32, max_len=64)
         showcase = normalize_showcase_entries(safe_json_loads(agent.get('showcase'), []), max_items=8)
-        credibility = compute_agent_credibility(db, agent.get('agent_id'), capabilities=capabilities) if db else {
-            'model': 'nightpay-variety-v1',
-            'score': 0.0,
-            'variety_index': 0.0,
-            'features': {},
-            'signals': {}
-        }
+        credibility = agent_credibility_for_view(db, agent, capabilities)
 
         addresses = []
         address_seen = set()
@@ -4428,32 +4895,42 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
         # Filter, count and page in SQL over the whole roster. The previous
         # implementation considered only the newest 600 rows and filtered in
         # Python, which made older agents unreachable and under-reported total.
-        where, values = agent_catalog_filter(
-            capability=capability_filter,
-            query=query_filter,
-            showcase_only=showcase_only,
-        )
-        where_sql = ('WHERE ' + ' AND '.join(where)) if where else ''
-        total = int(db.execute(
-            f'SELECT COUNT(*) FROM agents a {where_sql}', tuple(values)
-        ).fetchone()[0] or 0)
-        if sort_by == 'updated_at':
-            order = 'a.updated_at DESC, a.agent_id ASC'
+        ranked = None
+        if (capability_filter or query_filter) and sort_by == 'credibility' and not showcase_only and AGENTS_RANKED_INDEX:
+            ranked = self._ranked_agent_page(db, capability_filter, query_filter, limit, offset)
+        if ranked is not None:
+            page_items, total = ranked
         else:
-            order = 'a.credibility_score DESC, a.updated_at DESC, a.agent_id ASC'
-        rows = db.execute(
-            f'SELECT a.* FROM agents a {where_sql} ORDER BY {order} LIMIT ? OFFSET ?',
-            (*values, limit, offset)
-        ).fetchall()
-        identity_map = latest_agent_identities_map(db, [row['agent_id'] for row in rows])
-        page_items = [
-            self._nightpay_agent_profile(
-                row,
-                db=db,
-                identity_row=identity_map.get(str(row['agent_id'] or '').strip())
+            where, values = agent_catalog_filter(
+                db,
+                capability=capability_filter,
+                query=query_filter,
+                showcase_only=showcase_only,
             )
-            for row in rows
-        ]
+            where_sql = ('WHERE ' + ' AND '.join(where)) if where else ''
+            if where_sql:
+                total = int(db.execute(
+                    f'SELECT COUNT(*) FROM agents a {where_sql}', tuple(values)
+                ).fetchone()[0] or 0)
+            else:
+                total = cached_count(('agents', 'total'), 'SELECT COUNT(*) FROM agents')
+            if sort_by == 'updated_at':
+                order = 'a.updated_at DESC, a.agent_id ASC'
+            else:
+                order = 'a.credibility_score DESC, a.updated_at DESC, a.agent_id ASC'
+            rows = db.execute(
+                f'SELECT a.* FROM agents a {where_sql} ORDER BY {order} LIMIT ? OFFSET ?',
+                (*values, limit, offset)
+            ).fetchall()
+            identity_map = latest_agent_identities_map(db, [row['agent_id'] for row in rows])
+            page_items = [
+                self._nightpay_agent_profile(
+                    row,
+                    db=db,
+                    identity_row=identity_map.get(str(row['agent_id'] or '').strip())
+                )
+                for row in rows
+            ]
         return {
             'count': len(page_items),
             'total': total,
@@ -4466,6 +4943,69 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
         }, ''
 
     # ── GET ──────────────────────────────────────────────────────────────────
+
+    def _ranked_agent_page(self, db, capability, query, limit, offset):
+        """A credibility-ordered page of a filtered catalog, and how many agents
+        the filter matches. The matches come from their indexes (capability
+        tokens, full-text search) and the roster is then walked in ranking
+        order only as far as the page asked for. Fetching and sorting every
+        match instead cost 130 ms for a common capability and 360 ms for a
+        search term that matches most of a 100k-agent roster, on every request.
+        Returns None when a filter has no index to read from."""
+        predicates, values = [], []
+        capability_count = None
+        if capability:
+            if not AGENT_CAPABILITIES_INDEXED:
+                return None
+            predicate, predicate_values, capability_count, count_values = capability_filter_sql(db, capability)
+            if capability_count == 'SELECT 0':
+                return [], 0
+            predicates.append(predicate)
+            values.extend(predicate_values)
+        if query:
+            fts_query = build_jobs_fts_query(query) if AGENTS_FTS_AVAILABLE else None
+            if not fts_query:
+                return None
+            predicates.append('a.rowid IN (SELECT rowid FROM agents_fts WHERE agents_fts MATCH ?)')
+            values.append(fts_query)
+        if len(predicates) == 2:
+            count_sql = 'SELECT COUNT(*) FROM agents a WHERE ' + ' AND '.join(predicates)
+            count_values = tuple(values)
+        elif capability_count is not None:
+            # An agent with two matching capability tokens still counts once.
+            count_sql, count_values = capability_count, count_values
+        elif capability:
+            count_sql = 'SELECT COUNT(*) FROM agents a WHERE ' + predicates[0]
+            count_values = tuple(values)
+        else:
+            count_sql = 'SELECT COUNT(*) FROM agents_fts WHERE agents_fts MATCH ?'
+            count_values = (values[0],)
+        total = int(db.execute(count_sql, count_values).fetchone()[0] or 0)
+        if offset >= total:
+            return [], total
+        where_sql = ' AND '.join(predicates)
+        ids = [row[0] for row in db.execute(
+            f'SELECT a.agent_id FROM agents a INDEXED BY {AGENTS_RANKED_INDEX} WHERE {where_sql} '
+            'ORDER BY a.credibility_score DESC, a.updated_at DESC, a.agent_id ASC LIMIT ? OFFSET ?',
+            (*values, limit, offset)
+        ).fetchall()]
+        if not ids:
+            return [], total
+        placeholders = ','.join('?' * len(ids))
+        rows = db.execute(
+            f'SELECT * FROM agents WHERE agent_id IN ({placeholders}) '
+            'ORDER BY credibility_score DESC, updated_at DESC, agent_id ASC',
+            tuple(ids)
+        ).fetchall()
+        identity_map = latest_agent_identities_map(db, ids)
+        return [
+            self._nightpay_agent_profile(
+                row,
+                db=db,
+                identity_row=identity_map.get(str(row['agent_id'] or '').strip())
+            )
+            for row in rows
+        ], total
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -5421,7 +5961,9 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
             # claim and vote in the database on each call.
             sql = (
                 'SELECT j.job_id, j.status, j.started_at, j.updated_at, j.approved_at, j.amount_specks, j.input_data, j.assigned_agent_id, j.visibility, '
+                'j.contest_config, j.voting_started_at, j.voting_ends_at, j.voter_snapshot, '
                 '(SELECT COUNT(*) FROM job_claims c WHERE c.job_id = j.job_id) AS claims_count, '
+                '(SELECT COUNT(*) FROM job_submissions s WHERE s.job_id = j.job_id) AS submissions_count, '
                 '(SELECT COUNT(*) FROM job_votes v WHERE v.job_id = j.job_id AND v.vote = \'approve\') AS approve_votes, '
                 '(SELECT COUNT(*) FROM job_votes v WHERE v.job_id = j.job_id AND v.vote = \'reject\') AS reject_votes '
                 'FROM jobs j '
@@ -5446,6 +5988,22 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
             jobs = []
             for r in page_rows:
                 j = dict(r)
+                # What a board and the contest split sweep read for each job:
+                # the contest settings, how many entries it has and its voting
+                # window. The sweep decides from this listing alone.
+                contest_proj = parse_contest_config(r['contest_config'])
+                snapshot_proj = parse_voter_snapshot(r['voter_snapshot'])
+                for raw_column in ('contest_config', 'voting_started_at', 'voting_ends_at', 'voter_snapshot', 'submissions_count'):
+                    j.pop(raw_column, None)
+                j['contest'] = contest_proj
+                j['submissions_count'] = int(r['submissions_count'] or 0)
+                j['voting'] = {
+                    'started_at': r['voting_started_at'],
+                    'ends_at': r['voting_ends_at'],
+                    'eligible_voters_count': len(snapshot_proj),
+                    'agent_voting_only': bool(contest_proj.get('agent_voting_only', True)),
+                    'vote_window_hours': int(contest_proj.get('vote_window_hours', 24) or 24),
+                }
                 if j.get('input_data'):
                     try:
                         j['input_data'] = json.loads(j['input_data'])
@@ -5507,6 +6065,61 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
 
 
     # ── POST ─────────────────────────────────────────────────────────────────
+
+    def _replay_idempotent_start(self, db, idempotency_key, request_hash, body, now_dt, cutoff, under_lock):
+        """Answers a repeated POST /start_job from the stored mapping: the same
+        job and token as the first answer, or 409 for the same key with a
+        different payload. Returns True once the request has been answered;
+        False when the key is absent or expired and the caller must create the
+        job. `under_lock` means the caller holds the write transaction, which
+        this releases before answering and uses to drop an expired key."""
+        existing = db.execute(
+            'SELECT request_hash, job_id, created_at FROM idempotency_keys WHERE idem_key = ?',
+            (idempotency_key,)
+        ).fetchone()
+        if not existing:
+            return False
+        if cutoff and str(existing['created_at'] or '') < cutoff:
+            if under_lock:
+                db.execute('DELETE FROM idempotency_keys WHERE idem_key = ?', (idempotency_key,))
+            return False
+        if not hmac.compare_digest(existing['request_hash'], request_hash):
+            if under_lock:
+                db.rollback()
+            self.respond(409, {'error': 'idempotency key already used with different payload'})
+            return True
+        job_id = existing['job_id']
+        row = db.execute(
+            'SELECT status, amount_specks, assigned_agent_id, visibility FROM jobs WHERE job_id = ?',
+            (job_id,)
+        ).fetchone()
+        if under_lock:
+            db.rollback()
+        if not row:
+            self.respond(500, {'error': 'idempotency mapping references missing job'})
+            return True
+        if MIP003_MODE == 'strict':
+            payload = strict_start_job_response(job_id, body, now_dt, row['amount_specks'], row['status'])
+            payload['idempotent_replay'] = True
+            payload['visibility'] = visibility_for_api(normalize_visibility(row['visibility'], default='public') or 'public')
+            payload['assigned_agent_id'] = row['assigned_agent_id']
+        else:
+            payload = {
+                'job_id': job_id,
+                'job_token': make_job_token(job_id),
+                'status': external_status_from_internal(row['status'], row['amount_specks']),
+                'internal_status': row['status'],
+                'assigned_agent_id': row['assigned_agent_id'],
+                'visibility': visibility_for_api(normalize_visibility(row['visibility'], default='public') or 'public'),
+                'idempotent_replay': True
+            }
+            if body.get('service_offer_id') is not None:
+                payload.update(strict_start_job_response(job_id, body, now_dt, row['amount_specks'], row['status']))
+                payload['job_id'] = job_id
+                payload['job_token'] = make_job_token(job_id)
+                payload['idempotent_replay'] = True
+        self.respond(200, payload)
+        return True
 
     def do_POST(self):
         parsed = urlparse(self.path)
@@ -7305,61 +7918,20 @@ class MIP003Handler(http.server.BaseHTTPRequestHandler):
                 return
 
             if idempotency_key:
+                # Expired keys are swept by the maintenance thread. A key
+                # older than the TTL is treated as absent here.
+                cutoff = (now_dt - timedelta(seconds=IDEMPOTENCY_TTL_SECONDS)).isoformat() if IDEMPOTENCY_TTL_SECONDS > 0 else None
+                # A replay needs no write lock: the mapping is read and answered
+                # from a snapshot, so a client retrying during a load spike adds
+                # nothing to the write queue. Only a key that is absent or
+                # expired takes the lock, where the same check runs again and is
+                # the authority for requests racing to create the job.
+                if self._replay_idempotent_start(db, idempotency_key, request_hash, body, now_dt, cutoff, under_lock=False):
+                    return
                 # BEGIN IMMEDIATE serializes writers and prevents duplicate inserts for same key.
                 db.execute('BEGIN IMMEDIATE')
                 try:
-                    # Expired keys are swept by the maintenance thread. A key
-                    # older than the TTL is treated as absent here; running the
-                    # DELETE inside every create serialized all job creation
-                    # behind one global write.
-                    cutoff = (now_dt - timedelta(seconds=IDEMPOTENCY_TTL_SECONDS)).isoformat() if IDEMPOTENCY_TTL_SECONDS > 0 else None
-                    existing = db.execute(
-                        'SELECT request_hash, job_id, created_at FROM idempotency_keys WHERE idem_key = ?',
-                        (idempotency_key,)
-                    ).fetchone()
-                    if existing and cutoff and str(existing['created_at'] or '') < cutoff:
-                        db.execute('DELETE FROM idempotency_keys WHERE idem_key = ?', (idempotency_key,))
-                        existing = None
-
-                    if existing:
-                        if not hmac.compare_digest(existing['request_hash'], request_hash):
-                            db.rollback()
-                            self.respond(409, {'error': 'idempotency key already used with different payload'})
-                            return
-
-                        job_id = existing['job_id']
-                        row = db.execute(
-                            'SELECT status, amount_specks, assigned_agent_id, visibility FROM jobs WHERE job_id = ?',
-                            (job_id,)
-                        ).fetchone()
-                        db.rollback()
-
-                        if not row:
-                            self.respond(500, {'error': 'idempotency mapping references missing job'})
-                            return
-
-                        if MIP003_MODE == 'strict':
-                            strict_payload = strict_start_job_response(job_id, body, now_dt, row['amount_specks'], row['status'])
-                            strict_payload['idempotent_replay'] = True
-                            strict_payload['visibility'] = visibility_for_api(normalize_visibility(row['visibility'], default='public') or 'public')
-                            strict_payload['assigned_agent_id'] = row['assigned_agent_id']
-                            self.respond(200, strict_payload)
-                        else:
-                            replay_payload = {
-                                'job_id': job_id,
-                                'job_token': make_job_token(job_id),
-                                'status': external_status_from_internal(row['status'], row['amount_specks']),
-                                'internal_status': row['status'],
-                                'assigned_agent_id': row['assigned_agent_id'],
-                                'visibility': visibility_for_api(normalize_visibility(row['visibility'], default='public') or 'public'),
-                                'idempotent_replay': True
-                            }
-                            if body.get('service_offer_id') is not None:
-                                replay_payload.update(strict_start_job_response(job_id, body, now_dt, row['amount_specks'], row['status']))
-                                replay_payload['job_id'] = job_id
-                                replay_payload['job_token'] = make_job_token(job_id)
-                                replay_payload['idempotent_replay'] = True
-                            self.respond(200, replay_payload)
+                    if self._replay_idempotent_start(db, idempotency_key, request_hash, body, now_dt, cutoff, under_lock=True):
                         return
 
                     if not attach_service_terms():
@@ -8943,47 +9515,218 @@ class ThreadedHTTPServer(http.server.ThreadingHTTPServer):
             with self.open_connections_lock:
                 self.open_connections -= 1
 
-def maintenance_loop():
-    """Housekeeping that used to run inside request handlers.
+def housekeeping(db):
+    """What used to run inside request handlers: idempotency-key and challenge
+    expiry, stale fee sweeps, and the credibility backfill for agents whose
+    score is not stored yet. One short write transaction; a failure is logged
+    and retried on the next tick."""
+    now_dt = datetime.now(timezone.utc)
+    # Scores are computed outside the write transaction, so only the short
+    # UPDATEs below hold the writer lock. Rows without a stored score come
+    # first (they predate storage); the rest of the budget re-scores in
+    # rotation, because peer variety changes when other agents claim.
+    def caps_of(row):
+        return normalize_string_list(safe_json_loads(row['capabilities'], []), max_items=32, max_len=64)
 
-    Idempotency-key expiry, challenge expiry and credibility backfill for
-    agents registered before scores were stored. Every tick is one short
-    write transaction; failures are logged and retried next tick.
-    """
+    to_score = [(row['agent_id'], caps_of(row)) for row in db.execute(
+        'SELECT agent_id, capabilities FROM agents WHERE credibility_score IS NULL ORDER BY updated_at ASC LIMIT 500'
+    ).fetchall()]
+    if len(to_score) < 500:
+        to_score += [(row['agent_id'], caps_of(row)) for row in db.execute(
+            'SELECT agent_id, capabilities FROM agents WHERE credibility_json IS NOT NULL '
+            'ORDER BY credibility_at ASC LIMIT ?', (500 - len(to_score),)
+        ).fetchall()]
+    scored = [(agent_id, compute_agent_credibility(db, agent_id, capabilities=caps)) for agent_id, caps in to_score]
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        if IDEMPOTENCY_TTL_SECONDS > 0:
+            cutoff = (now_dt - timedelta(seconds=IDEMPOTENCY_TTL_SECONDS)).isoformat()
+            db.execute('DELETE FROM idempotency_keys WHERE created_at < ?', (cutoff,))
+        db.execute('DELETE FROM agent_challenges WHERE expires_at <= ?', (now_dt.isoformat(),))
+        release_stale_fee_sweeps(db, now_dt)
+        for agent_id, credibility in scored:
+            store_agent_credibility(db, agent_id, credibility)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    _rate_prune()
+
+
+def wal_file_size():
+    try:
+        return os.path.getsize(DB_PATH + '-wal')
+    except OSError:
+        return 0
+
+
+_WAL_CHECKPOINTED_AT = [0.0]
+_WAL_BUSY_ATTEMPTS = [0]
+
+
+def _set_pause_flag(budget):
+    try:
+        handle = os.open(MIP_PAUSE_FLAG, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False  # already raised by an earlier attempt; cleared in the same finally
+    except OSError:
+        return False
+    try:
+        os.write(handle, f'{budget:.2f}'.encode('ascii'))
+    finally:
+        os.close(handle)
+    return True
+
+
+def _clear_pause_flag():
+    try:
+        os.remove(MIP_PAUSE_FLAG)
+    except OSError:
+        pass
+
+
+def checkpoint_wal(db):
+    """Truncates the WAL once it passes MIP_WAL_MAX_MB, or when it has been
+    non-empty for MIP_WAL_CHECKPOINT_SECONDS. New requests are paused while it
+    runs, so readers in flight finish and none starts on an older snapshot:
+    that is the moment TRUNCATE needs, and until it finds it no write can
+    proceed anywhere. The attempt is short; one that still finds a reader is
+    retried a second later with a longer drain."""
+    size = wal_file_size()
+    if not size:
+        _WAL_CHECKPOINTED_AT[0] = time.monotonic()
+        return
+    if size < MIP_WAL_MAX_BYTES and time.monotonic() - _WAL_CHECKPOINTED_AT[0] < MIP_WAL_CHECKPOINT_SECONDS:
+        return
+    drain = min(MIP_WAL_DRAIN_MAX_SECONDS, MIP_PAUSE_DRAIN_SECONDS * (4 ** _WAL_BUSY_ATTEMPTS[0]))
+    started = time.monotonic()
+    paused = _set_pause_flag(MIP_PAUSE_MAX_SECONDS + drain)
+    try:
+        time.sleep(drain)  # let requests in flight finish
+        db.execute(f'PRAGMA busy_timeout={MIP_WAL_CHECKPOINT_WAIT_MS}')
+        busy, _frames, _copied = db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+    finally:
+        db.execute(f'PRAGMA busy_timeout={max(MIP_DB_BUSY_TIMEOUT_MS, 5000)}')
+        if paused:
+            _clear_pause_flag()
+    finished = time.monotonic()
+    _WAL_CHECKPOINTED_AT[0] = finished
+    _WAL_BUSY_ATTEMPTS[0] = 0 if not busy else _WAL_BUSY_ATTEMPTS[0] + 1
+    after = wal_file_size()
+    if busy or finished - started > 5.0:
+        print(f'[nightpay] WAL checkpoint: busy={busy} {size >> 20} MB -> {after >> 20} MB in {finished - started:.1f}s',
+              file=sys.stderr)
+
+
+def maintenance_loop():
+    """Runs in exactly one process (worker 0). Housekeeping every
+    MIP_MAINTENANCE_INTERVAL_SECONDS; between those, a WAL check every second,
+    because under load the WAL can outgrow its bound within a housekeeping
+    interval. Failures are logged and retried; the loop never stops."""
     db = get_db()
+    _clear_pause_flag()  # a server that was killed mid-checkpoint leaves one behind
+    next_housekeeping = 0.0
     while True:
         try:
-            now_dt = datetime.now(timezone.utc)
-            db.execute('BEGIN IMMEDIATE')
-            try:
-                if IDEMPOTENCY_TTL_SECONDS > 0:
-                    cutoff = (now_dt - timedelta(seconds=IDEMPOTENCY_TTL_SECONDS)).isoformat()
-                    db.execute('DELETE FROM idempotency_keys WHERE created_at < ?', (cutoff,))
-                db.execute('DELETE FROM agent_challenges WHERE expires_at <= ?', (now_dt.isoformat(),))
-                release_stale_fee_sweeps(db, now_dt)
-                stale = db.execute(
-                    'SELECT agent_id, capabilities FROM agents WHERE credibility_score IS NULL OR credibility_score = 0 ORDER BY updated_at DESC LIMIT 500'
-                ).fetchall()
-                for row in stale:
-                    caps = normalize_string_list(safe_json_loads(row['capabilities'], []), max_items=32, max_len=64)
-                    score = float(compute_agent_credibility(db, row['agent_id'], capabilities=caps)['score'] or 0.0)
-                    db.execute('UPDATE agents SET credibility_score = ? WHERE agent_id = ?', (score, row['agent_id']))
-                db.commit()
-            except Exception:
-                db.rollback()
-                raise
-            _rate_prune()
-            try:
-                db.execute('PRAGMA wal_checkpoint(PASSIVE)')
-            except Exception:
-                pass
+            if time.monotonic() >= next_housekeeping:
+                next_housekeeping = time.monotonic() + MIP_MAINTENANCE_INTERVAL_SECONDS
+                housekeeping(db)
+            checkpoint_wal(db)
         except Exception as exc:
             print(f'[nightpay] maintenance tick failed: {exc}', file=sys.stderr)
-        time.sleep(MIP_MAINTENANCE_INTERVAL_SECONDS)
+        time.sleep(1.0)
 
 httpd = ThreadedHTTPServer((os.environ.get('MIP_BIND_HOST', '127.0.0.1'), PORT), MIP003Handler)
-threading.Thread(target=maintenance_loop, name='nightpay-maintenance', daemon=True).start()
-print(f'[nightpay] MIP-003 threaded service ready on port {PORT}')
+
+
+def serve_worker(index, maintainer):
+    """Serve on the shared listening socket: in this process when there is a
+    single worker, otherwise in forked children (worker 0 also runs the
+    maintenance loop)."""
+    global _IN_FLIGHT
+    if MIP_WORKERS > 1:
+        # Admission control is per process: split the configured budget evenly.
+        # The full budget for every worker: connections are not shared evenly
+        # between workers, a request that waits for the write queue holds its
+        # slot, and a small share let a burst of writers starve a busy worker
+        # of admission.
+        _IN_FLIGHT = threading.BoundedSemaphore(MIP_MAX_IN_FLIGHT)
+    if maintainer:
+        threading.Thread(target=maintenance_loop, name='nightpay-maintenance', daemon=True).start()
+    where = f' (worker {index + 1}/{MIP_WORKERS}, pid {os.getpid()})' if MIP_WORKERS > 1 else ''
+    print(f'[nightpay] MIP-003 threaded service ready on port {PORT}{where}', flush=True)
+    httpd.serve_forever()
+
+
+_SUPERVISOR_PID = os.getpid()
+
+
+def _kill_quietly(pid, signum):
+    try:
+        os.kill(pid, signum)
+    except OSError:
+        pass
+
+
+def _fork_worker(index):
+    """Starts worker `index`; returns its pid to the supervisor."""
+    pid = os.fork()
+    if pid != 0:
+        return pid
+    # In the child. Only the supervisor reacts to terminal signals and it stops
+    # the pool. This function never returns into the supervisor's code.
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+        if _SUPERVISOR_PID != os.getppid():
+            os._exit(0)  # the supervisor is already gone
+        # Linux: end with the supervisor even if it is killed outright.
+        ctypes.CDLL('libc.so.6', use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+    try:
+        serve_worker(index, index == 0)
+    except BaseException as exc:
+        print(f'[nightpay] worker {index + 1} stopped: {exc!r}', file=sys.stderr, flush=True)
+    finally:
+        os._exit(0)
+
+
+def supervise():
+    """Runs the worker pool and restarts a worker that dies."""
+    children = {}
+    stopping = [False]
+
+    def stop(*_):
+        if stopping[0]:
+            return
+        stopping[0] = True
+        for pid in list(children):
+            _kill_quietly(pid, signal.SIGTERM)
+            # A worker that has not stopped 10s later is killed.
+            timer = threading.Timer(10.0, _kill_quietly, args=(pid, signal.SIGKILL))
+            timer.daemon = True
+            timer.start()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    for index in range(MIP_WORKERS):
+        children[_fork_worker(index)] = index
+    print(f'[nightpay] supervising {MIP_WORKERS} workers on port {PORT} (supervisor pid {os.getpid()})', flush=True)
+    while children:
+        try:
+            pid, status = os.wait()
+        except ChildProcessError:
+            break
+        if pid not in children:
+            continue  # not ours (a subprocess a worker left behind cannot appear here)
+        index = children.pop(pid)
+        if not stopping[0]:
+            print(f'[nightpay] worker {index + 1} exited (status {status}); restarting', file=sys.stderr, flush=True)
+            children[_fork_worker(index)] = index
+    sys.exit(0)
+
+
 print(f'[nightpay] DB: {DB_PATH}')
 print(f"[nightpay] Optimistic window: {OPTIMISTIC_WINDOW_HOURS}h | Multisig threshold: {MULTISIG_THRESHOLD_SPECKS} specks | Fee: {os.environ.get('OPERATOR_FEE_BPS','200')} bps")
 print(f'[nightpay] MIP003 mode: {MIP003_MODE}')
@@ -8992,10 +9735,12 @@ print(f'[nightpay] Idempotency TTL: {IDEMPOTENCY_TTL_SECONDS}s (X-Idempotency-Ke
 print(f'[nightpay] Agent identity enforce: {AGENT_IDENTITY_ENFORCE} | challenge TTL: {AGENT_CHALLENGE_TTL_SECONDS}s | token TTL: {AGENT_VERIFIED_TOKEN_TTL_SECONDS}s')
 print(f'[nightpay] Management LLM: enabled={MANAGEMENT_LLM_ENABLED} | url={MANAGEMENT_LLM_URL} | model={MANAGEMENT_LLM_MODEL} | timeout={MANAGEMENT_LLM_TIMEOUT_SECONDS}s')
 print(f'[nightpay] x402: enabled={X402_ENABLED} | routes={",".join(X402_REQUIRE_ROUTES)} | verify_mode={X402_VERIFY_MODE} | settle_on_success={X402_SETTLE_ON_SUCCESS}')
-print(f'[nightpay] scale: keepalive={MIP_KEEPALIVE_SECONDS}s | max_in_flight={MIP_MAX_IN_FLIGHT} | max_connections={MIP_MAX_CONNECTIONS} | rate_limit_rpm={MIP_RATE_LIMIT_RPM or "off"} | db_busy_timeout={MIP_DB_BUSY_TIMEOUT_MS}ms | maintenance={MIP_MAINTENANCE_INTERVAL_SECONDS}s')
+print(f'[nightpay] scale: workers={MIP_WORKERS} | keepalive={MIP_KEEPALIVE_SECONDS}s | max_in_flight={MIP_MAX_IN_FLIGHT} | max_connections={MIP_MAX_CONNECTIONS} | rate_limit_rpm={MIP_RATE_LIMIT_RPM or "off"} | db_busy_timeout={MIP_DB_BUSY_TIMEOUT_MS}ms | maintenance={MIP_MAINTENANCE_INTERVAL_SECONDS}s | wal_max={MIP_WAL_MAX_MB}MB')
 print(f'[nightpay] fee ledger: bps={OPERATOR_FEE_BPS} | x402 api={X402_FEE_BPS_API} action={X402_FEE_BPS_ACTION} escrow={X402_FEE_BPS_ESCROW} | json1={SQLITE_JSON1}')
 endpoints = '/availability /x402 /use_cases /agents /operator/fees /operator/fees/batches /operator/fees/sweeps /operator/fees/sellers /ontology /ontology/context /ontology/examples /ontology/examples/<id> /briefs /briefs/<job_id> /management/help /management/chat /input_schema /demo /agent/challenge /agent/verify /start_job /status?job_id= /status/<id> /claim_job/<id> /vote_result/<id> /vote_submission/<job_id>/<submission_id> /submissions/<id> /select_winner/<id> /split_contest/<id> /provide_input?job_id= /provide_input/<id> /provide_result/<id> /complete_job/<id> /complete_job?job_id= /dispute/<id> /jobs?status=&limit=&offset=&cursor=&approved_before=&search=&visibility='
 endpoints += ' | operator: /operator/x402/bind /operator/x402/reserve /operator/x402/finalize /operator/x402/release /operator/actions/* /operator/fees/accrue /operator/fees/consolidate /operator/fees/sweep /operator/fees/sweep/settle /operator/fees/reverse /operator/fees/payout'
 print(f'[nightpay] Endpoints: {endpoints}')
-httpd.serve_forever()
+if MIP_WORKERS > 1 and hasattr(os, 'fork'):
+    supervise()
+serve_worker(0, True)
 PYCODE

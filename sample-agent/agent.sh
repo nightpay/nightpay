@@ -575,7 +575,13 @@ doctor_cmd() {
     is_placeholder "${MASUMI_API_KEY:-}" && fail "MASUMI_API_KEY configured" || pass "MASUMI_API_KEY configured"
     is_placeholder "${OPERATOR_ADDRESS:-}" && fail "OPERATOR_ADDRESS configured" || pass "OPERATOR_ADDRESS configured"
     is_placeholder "${RECEIPT_CONTRACT_ADDRESS:-}" && fail "RECEIPT_CONTRACT_ADDRESS configured" || pass "RECEIPT_CONTRACT_ADDRESS configured"
-    is_placeholder "${BRIDGE_URL:-}" && fail "BRIDGE_URL configured" || pass "BRIDGE_URL configured"
+    if [[ -z "${BRIDGE_URL:-}" ]]; then
+      # Without a bridge the gateway runs in stub mode: commitments are computed
+      # locally and nothing is submitted to Midnight. Posting still works.
+      warn "BRIDGE_URL not set: stub mode, no Midnight transaction is submitted"
+    else
+      pass "BRIDGE_URL configured"
+    fi
     [[ "${MIDNIGHT_NETWORK:-}" == "preprod" || "${MIDNIGHT_NETWORK:-}" == "mainnet" ]] && \
       pass "MIDNIGHT_NETWORK set (${MIDNIGHT_NETWORK})" || warn "MIDNIGHT_NETWORK is not preprod/mainnet"
 

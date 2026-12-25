@@ -26,7 +26,7 @@ if (!COMMANDS.includes(command)) {
 }
 
 // ─── Version ─────────────────────────────────────────────────────────────────
-let VERSION = "0.6.0";
+let VERSION = "0.7.0";
 try {
   const pkg = JSON.parse(readFileSync(resolve(PKG_ROOT, "package.json"), "utf8"));
   VERSION = pkg.version || VERSION;

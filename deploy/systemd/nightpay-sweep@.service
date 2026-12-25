@@ -1,0 +1,20 @@
+[Unit]
+Description=NightPay scheduled job: %i
+After=network.target nightpay-marketplace.service
+OnFailure=nightpay-alert@%p.service
+
+[Service]
+Type=oneshot
+User=nightpay
+Group=nightpay
+WorkingDirectory=/opt/nightpay-marketplace/current
+Environment=PATH=/usr/bin:/bin
+Environment=HOME=/var/lib/nightpay
+Environment=NODE_ENV=production
+ExecStart=/bin/bash /opt/nightpay-marketplace/current/bin/nightpay-scheduled.sh %i
+TimeoutStartSec=30min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/nightpay

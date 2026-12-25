@@ -494,13 +494,13 @@ validate_amount() {
   local amount="$1"
   # SECURITY: enforce integer type, min, and max before any network call
   if ! [[ "$amount" =~ ^[0-9]+$ ]]; then
-    echo "ERROR: amount must be a positive integer (specks)"; exit 1
+    echo "ERROR: amount must be a positive integer (specks)" >&2; exit 1
   fi
   if (( amount < MIN_BOUNTY_SPECKS )); then
-    echo "ERROR: Amount $amount below minimum $MIN_BOUNTY_SPECKS specks"; exit 1
+    echo "ERROR: Amount $amount below minimum $MIN_BOUNTY_SPECKS specks" >&2; exit 1
   fi
   if (( amount > MAX_BOUNTY_SPECKS )); then
-    echo "ERROR: Amount $amount exceeds maximum $MAX_BOUNTY_SPECKS specks"; exit 1
+    echo "ERROR: Amount $amount exceeds maximum $MAX_BOUNTY_SPECKS specks" >&2; exit 1
   fi
 }
 
@@ -1089,10 +1089,12 @@ print(json.dumps({
 
   approve-multisig)
     # Each approver runs this with their own key.
+    # <commitment_hash> is the same value you will pass to `complete`: the
+    # approval is a signature over job_id, that hash, a timestamp and a nonce.
     # Collect M blobs and pass all sigs to: gateway.sh complete <id> <commit> --approvals sig1:ts1:nonce1,...
-    JOB_ID="${1:?Usage: approve-multisig <job_id> <output_hash> <approver_key>}"
-    OUTPUT_HASH="${2:?Usage: approve-multisig <job_id> <output_hash> <approver_key>}"
-    APPROVER_KEY="${3:?Usage: approve-multisig <job_id> <output_hash> <approver_key>}"
+    JOB_ID="${1:?Usage: approve-multisig <job_id> <commitment_hash> <approver_key>}"
+    OUTPUT_HASH="${2:?Usage: approve-multisig <job_id> <commitment_hash> <approver_key>}"
+    APPROVER_KEY="${3:?Usage: approve-multisig <job_id> <commitment_hash> <approver_key>}"
 
     validate_job_id "$JOB_ID"
     validate_commitment "$OUTPUT_HASH"  # reuse 64-hex validator
@@ -1217,7 +1219,21 @@ print(json.dumps(d))
       # On bridge error (000, 5xx) fall through — let the ZK circuit be the final gate
     fi
 
-    RESULT_DATA=$(masumi_get "/purchases/$JOB_ID/result")
+    RESULT_DATA=$(masumi_get "/purchases/$JOB_ID/result" 2>/dev/null) || RESULT_DATA=""
+    if [[ -z "$RESULT_DATA" ]]; then
+      # A job created directly on MIP-003 (an x402-paid route, start-job or
+      # hire-direct) has no Masumi purchase: read what the agent delivered
+      # from MIP-003 with the operator bearer instead.
+      RESULT_DATA=$(curl -sf --max-time 10 "${MIP_STATUS_AUTH_ARGS[@]}" "${MIP003_BASE}/status/${JOB_ID}" 2>/dev/null | python3 -c "
+import sys, json
+try:
+    data = json.load(sys.stdin)
+    delivered = data.get('result') if data.get('result') else data.get('extra_input')
+    print(json.dumps(delivered if delivered is not None else data))
+except Exception:
+    sys.exit(1)
+" 2>/dev/null) || { echo -e "${RED}ERROR${RESET}: no result found for ${JOB_ID} on Masumi or MIP-003 — refusing to mint a receipt" >&2; exit 1; }
+    fi
 
     # SECURITY: canonical JSON (sorted keys, no whitespace) prevents hash
     # manipulation via key reordering or whitespace changes in the API response
@@ -1523,13 +1539,13 @@ print(json.dumps({
     # Fetch one paginated slice of jobs ready for optimistic completion.
     NOW_ISO=$(python3 -c "
 from datetime import datetime, timezone
-print(datetime.now(timezone.utc).isoformat())
+print(datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))  # URL-safe: no '+' for a query string
 ")
     MIP_SWEEP_AUTH_ARGS=()
     if [[ -n "${OPERATOR_SECRET_KEY:-}" ]]; then
       MIP_SWEEP_AUTH_ARGS=(-H "Authorization: Bearer ${OPERATOR_SECRET_KEY}")
     fi
-    JOBS_JSON=$(curl -sf --max-time 10 "${MIP_SWEEP_AUTH_ARGS[@]}" "${MIP_SWEEP_URL}/jobs?status=awaiting_approval&visibility=all&approved_before=${NOW_ISO}&limit=${OPTIMISTIC_SWEEP_PAGE_SIZE}&offset=0" 2>/dev/null || echo '{"jobs":[]}')
+    JOBS_JSON=$(curl -sf --max-time 10 "${MIP_SWEEP_AUTH_ARGS[@]}" "${MIP_SWEEP_URL}/jobs?status=awaiting_approval&visibility=all&approved_before=${NOW_ISO}&limit=${OPTIMISTIC_SWEEP_PAGE_SIZE}&offset=0" 2>/dev/null) || { echo -e "${RED}ERROR${RESET}: could not list jobs awaiting approval on ${MIP_SWEEP_URL}" >&2; exit 1; }
 
     # Filter for expired windows and auto-complete each
     python3 -c "
@@ -1576,7 +1592,9 @@ for job in jobs:
         done += 1
     else:
         result = subprocess.run(
-            ['/usr/bin/env', 'bash', gateway, 'complete', jid, commit],
+            # The bash running this gateway, passed in as argv[4]: "bash" alone
+            # may resolve to a different shell (WSL's, on a Windows machine).
+            [sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else 'bash', gateway, 'complete', jid, commit],
             env=env, capture_output=True, text=True
         )
         if result.returncode == 0:
@@ -1587,7 +1605,7 @@ for job in jobs:
             errors += 1
 
 print(f'Sweep complete: {done} completed, {errors} errors.', file=sys.stderr)
-" "$JOBS_JSON" "$0" "$DRY_RUN"
+" "$JOBS_JSON" "$0" "$DRY_RUN" "${BASH:-bash}"
     ;;
 
   # ─── Pool Lifecycle Commands ──────────────────────────────────────────────────
@@ -1767,9 +1785,10 @@ print(json.dumps({
       FUNDER_NULLIFIER=$(echo "$RECALLED" | python3 -c "import sys,json; print(json.loads(sys.stdin.read())['funderNullifier'])")
     else
       POOL_COMMITMENT="${1:?Usage: claim-refund <pool_commitment> <funder_nullifier>  OR  claim-refund --memory-id <id>}"
-      FUNDER_NULLIFIER="${2:?Usage: claim-refund <pool_commitment> <funder_nullifier>}"
+      FUNDER_NULLIFIER="${2:?Usage: claim-refund <pool_commitment> <funder_nullifier>  OR  claim-refund --memory-id <id>}"
     fi
     validate_commitment "$POOL_COMMITMENT"
+    validate_commitment "$FUNDER_NULLIFIER"
 
     if [[ -n "$BRIDGE_URL" ]]; then
       bridge_post "/claimRefund" "{\"poolCommitment\":\"$POOL_COMMITMENT\",\"funderNullifier\":\"$FUNDER_NULLIFIER\"}" 2>/dev/null || true
@@ -1922,7 +1941,9 @@ while True:
             done += 1
             continue
 
-        cmd = ['/usr/bin/env', 'bash', gateway, 'refund', jid, commit]
+        # The bash running this gateway, passed in as argv[7]: "bash" alone may
+        # resolve to a different shell (WSL's, on a Windows developer machine).
+        cmd = [sys.argv[7] if len(sys.argv) > 7 and sys.argv[7] else 'bash', gateway, 'refund', jid, commit]
         if len(refund_addr) == 64 and all(c in '0123456789abcdef' for c in refund_addr):
             cmd.append(refund_addr)
         result = subprocess.run(cmd, capture_output=True, text=True)
@@ -1940,7 +1961,7 @@ while True:
     offset += page_size
 
 print(f'Unclaimed refund sweep: scanned={scanned}, candidates={candidates}, refunded={done}, errors={errors}.', file=sys.stderr)
-" "$MIP_REFUND_URL" "$0" "$DRY_RUN" "$UNCLAIMED_REFUND_HOURS" "$UNCLAIMED_SWEEP_PAGE_SIZE" "${OPERATOR_SECRET_KEY:-}"
+" "$MIP_REFUND_URL" "$0" "$DRY_RUN" "$UNCLAIMED_REFUND_HOURS" "$UNCLAIMED_SWEEP_PAGE_SIZE" "${OPERATOR_SECRET_KEY:-}" "${BASH:-bash}"
     ;;
 
   split-unselected)

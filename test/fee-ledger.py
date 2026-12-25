@@ -11,6 +11,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -539,6 +540,12 @@ class ScaleBehaviorTests(unittest.TestCase):
         self.assertEqual(status, 200, data)
         self.assertEqual(data["total"], 834)
         self.assertTrue(all("translation" in agent["capabilities"] for agent in data["agents"]))
+        # The capability index keeps the old matching rules: a substring of one
+        # capability, any letter case, LIKE metacharacters literal.
+        for term, expected in (("translat", 834), ("TRANSLATION", 834), ("tier-1", 357), ("%ranslation", 0)):
+            status, data = self.request(f"/agents?capability={quote(term)}&limit=5")
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["total"], expected, term)
         status, data = self.request("/agents?showcase_only=1&limit=200")
         self.assertEqual(status, 200, data)
         self.assertEqual(data["total"], 50)
@@ -552,6 +559,17 @@ class ScaleBehaviorTests(unittest.TestCase):
         scores = [agent["credibility_score"] for agent in data["agents"]]
         self.assertEqual(scores, sorted(scores, reverse=True))
         self.assertTrue(listed)
+        # Changing or removing a profile moves its rows in the index.
+        self.assertEqual(self.sql("SELECT COUNT(*) AS n FROM agent_capabilities")[0][0], 5000)
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("UPDATE agents SET capabilities = ? WHERE agent_id = 'scale.agent0000'", (json.dumps(["proofreading"]),))
+            db.execute("DELETE FROM agents WHERE agent_id = 'scale.agent0001'")
+            db.commit()
+        status, data = self.request("/agents?capability=translation&limit=5")
+        self.assertEqual(data["total"], 833)
+        status, data = self.request("/agents?capability=proofreading&limit=5")
+        self.assertEqual([agent["agent_id"] for agent in data["agents"]], ["scale.agent0000"])
+        self.assertEqual(self.sql("SELECT COUNT(*) AS n FROM agent_capabilities WHERE agent_id = 'scale.agent0001'")[0][0], 0)
 
     def test_02_claims_are_atomic_under_contention(self):
         status, data = self.request("/start_job", {"amount_specks": 20000, "input_data": {"description": "contest capacity"},

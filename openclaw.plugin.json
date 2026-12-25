@@ -2,7 +2,7 @@
   "id": "nightpay",
   "name": "NightPay",
   "description": "Anonymous community bounty pools \u2014 Midnight ZK proofs + Masumi settlement + Cardano finality, with x402 v2 paid API routes. Skills auto-loaded from skills/nightpay/.",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "configSchema": {
     "type": "object",
     "additionalProperties": false,

@@ -1,0 +1,11 @@
+[Unit]
+Description=Back up NightPay state daily
+
+[Timer]
+OnCalendar=*-*-* 02:17:00
+Persistent=true
+RandomizedDelaySec=10min
+Unit=nightpay-backup.service
+
+[Install]
+WantedBy=timers.target

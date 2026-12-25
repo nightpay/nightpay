@@ -1,7 +1,7 @@
 {
   "name": "@nightpay/x402",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.7.0",
   "type": "module",
   "description": "NightPay x402 v2 Cardano edge gateway, client and facilitator helpers",
   "engines": {

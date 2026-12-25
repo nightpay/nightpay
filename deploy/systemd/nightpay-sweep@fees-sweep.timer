@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily: consolidate the 2% fee and sweep it to the treasury
+
+[Timer]
+OnCalendar=*-*-* 05:11:00
+AccuracySec=1min
+Unit=nightpay-sweep@fees-sweep.service
+
+[Install]
+WantedBy=timers.target

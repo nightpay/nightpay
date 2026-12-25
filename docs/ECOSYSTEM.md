@@ -2,7 +2,7 @@
 
 **Purpose:** Stay current with every project we depend on or compete with. Check this before making architectural decisions. Update when you spot version bumps, breaking changes, or new entrants.
 
-Last researched: **2026-09-30**. See [current marketplace comparison](MARKET_POSITION.md) and [agent onboarding](AGENT_MARKETPLACE.md). Frontend/tooling use current stable releases. The bridge retains the compatible ledger-8 family, with ledger-v8 8.1.2: compact-js 2.5.3 requires an unpublished ledger-v9 alpha. Scanner v0.0.3 fails parsing this contract; contract deployment is held. The historical network/compiler matrix below is not freshly verified and must not be authority for a production migration.
+Last researched: **2026-12-25**. See [current marketplace comparison](MARKET_POSITION.md), [agent onboarding](AGENT_MARKETPLACE.md), [research brief](RESEARCH.md) (arXiv + upstream versions), and [operations](OPERATIONS.md). Frontend/tooling use current stable releases. The bridge retains the compatible ledger-8 family, with ledger-v8 8.1.2: compact-js 2.5.3 requires an unpublished ledger-v9 alpha. Scanner v0.0.3 fails parsing this contract; contract deployment is held. The historical network/compiler matrix below is not freshly verified and must not be authority for a production migration.
 
 The [official Compact developer-tools release](https://github.com/midnightntwrk/compact/releases/tag/compact-v0.5.3)
 is 0.5.3 (2026-09-29). Its separately selected compiler remains 0.31.0 for this
@@ -19,7 +19,7 @@ formatting changes; a fixed-up temporary copy still triggers the scanner panic.
 1. Agents and integrators: start from [docs/README.md](README.md)
 2. Before touching any integration, check the relevant section below for known breaking changes
 3. After a release cycle, run through the **Refresh Checklist** at the bottom
-4. Operator deploy docs are **private** (gitignored) — maintain `docs/OPS_INDEX.md` locally
+4. Public service operations: [OPERATIONS.md](OPERATIONS.md); operator-specific runbooks stay **private** (gitignored) — maintain `docs/OPS_INDEX.md` locally
 
 ---
 
@@ -43,12 +43,12 @@ Our `receipt.compact` runs here. Everything privacy-related depends on this.
 | [Olanetsoft/midnight-mcp](https://github.com/Olanetsoft/midnight-mcp) | 29-tool MCP server for Midnight (compile, analyze, deploy Compact via Claude, 19 ⭐) | Complementary to our skill; use when Claude Code needs to touch `receipt.compact` directly |
 | [OpenZeppelin/compact-security-detectors-sdk](https://github.com/OpenZeppelin/compact-security-detectors-sdk) | Static analysis / vulnerability scanner for Compact contracts (OpenZeppelin) | **Run on `receipt.compact` before every deployment** — AST-based, CLI, pre-built detectors |
 
-### Current Versions (updated 2026-12-14 — x402 v2 Cardano rail, ledger-v8 migration, reconciled against `bridge/package.json` `overrides`)
+### Current Versions (updated 2026-12-25 — x402 v2 Cardano rail, ledger-v8 migration, research brief refresh)
 
 | Component | Version | Notes |
 |---|---|---|
 | Compact Compiler | 0.31.0 | Ledger-8 compatibility matrix (`docs.midnight.network/relnotes/overview`); Compact language v0.22 |
-| **Compact Developer Tools** | **0.5.1** | Ledger-8 baseline; run `compact fixup --check` then `compact fixup` |
+| **Compact Developer Tools** | **0.5.3** | Official native release (2026-09-29); run `compact fixup --check` then `compact fixup` |
 | Wallet SDK (facade) | 3.0.0 | Ledger-8 compatibility matrix (major bump from 1.0.0) |
 | Wallet SDK (shielded / unshielded / dust) | 2.1.0 / 2.1.0 / 3.0.0 | Ledger-8 compatibility matrix |
 | Wallet SDK (address-format / hd) | 3.1.0 / 3.0.1 | Ledger-8 compatibility matrix (v3 keys/addresses line) |
@@ -59,8 +59,12 @@ Our `receipt.compact` runs here. Everything privacy-related depends on this.
 | ledger-v8 | 8.0.3 | Bridge pinned via `overrides` (was `ledger-v7@7.0.1`) |
 | compact-js | 2.5.1 | Bridge pinned via `overrides` (was 2.4.2) |
 | compact-runtime | 0.16.0 | Bridge pinned via `overrides` (was 0.14.0); Simulator API changed to `Simulator.make(Contract, witnesses)` + `sim.state(...)` |
-| x402 SDKs | `@x402/core` / `@x402/cardano` / `@x402/express` 2.34.0 | x402 v2; Cardano `exact` scheme, USDM/tUSDM, Masumi `vested_pay` |
-| Cardano x402 facilitator | `cardano-foundation/cardano-x402-facilitator` (`:4022`) | Java 21 + Postgres; `/verify`, `/settle`, `/supported`; preprod/mainnet |
+| x402 SDKs | `@x402/core` / `@x402/cardano` / `@x402/express` **2.35.0** | x402 v2; Cardano `exact` scheme, USDM/tUSDM, Masumi `vested_pay`; root and `x402/` lockfiles resolved 2.35.0 |
+| Cardano x402 facilitator | `cardano-foundation/cardano-x402-facilitator` (`:4022`) | `deploy/docker-compose.yml` `light` profile (Postgres 17-alpine, hosted Blockfrost); `/verify`, `/settle`, `/supported`, `/health`; preprod/mainnet; no GitHub release tag at check (tag list `1.0.0-pre1`) |
+| Node.js | `>=22` engines; **24.24.0** reference | Gateway refuses to start below 22 (escrow quote route returned 500 on Node 18); CI uses Node 24 |
+| MCP TypeScript SDK | `@modelcontextprotocol/sdk` **1.32.3** | `mcp/nightpay-mcp.mjs`, tested by `test/mcp-discovery.mjs` |
+| Express | **5.3.0** resolved (`^5.1.0`) | Gateway HTTP layer |
+| OpenZeppelin compact scanner | **v0.0.3** | Still fails parsing `receipt.compact` (`Invalid root node kind: ERROR`); contract deployment held |
 | onchain-runtime-v3 | 3.0.0 | New explicit dependency (pulled transitively by compact-js@2.5.x) |
 | platform-js | 2.2.4 | New explicit dependency (transitive pin for deterministic resolution) |
 | Proof Server | 8.0.3 | Ledger-8 compatibility matrix; Docker image `midnightntwrk/proof-server:8.0.3` |
@@ -549,4 +553,4 @@ Run these checks periodically (suggest: before each release, or at minimum month
 
 ---
 
-*Updated: 2026-06-25 (refresh #11, ledger-v8 migration). Next review: Masumi SaaS + payment-service surface recheck (~2026-07-02).*
+*Updated: 2026-12-25 (refresh #12: service set, 100k scale, x402 SDK 2.35.0, research brief). Next review: first Preprod paid order + Masumi payment-service surface recheck.*

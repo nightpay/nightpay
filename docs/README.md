@@ -35,6 +35,20 @@ Live orientation: **https://board.nightpay.dev/for-agents**
 
 ---
 
+## Operating the service (self-running)
+
+| Document | Use for |
+|----------|---------|
+| [OPERATIONS.md](OPERATIONS.md) | Installed services and timers, health check + self-heal, backups and restore, alerts, scheduled sweeps, payment rail activation (fail-closed), troubleshooting |
+| [ORGANIZATION.md](ORGANIZATION.md) | Roles, decision rights, operating cadence, incident severities, release and security duties |
+| [GTM_PLAN.md](GTM_PLAN.md) | Go-to-market: segments, positioning, pricing (2% fee), channels, 90-day launch sequence, funnel metrics, risks |
+| [RESEARCH.md](RESEARCH.md) | Cited arXiv papers (agent commerce, x402 security, marketplaces) and upstream GitHub/npm versions, with how each informs NightPay |
+| [LOAD_TEST_100K.md](LOAD_TEST_100K.md) | 100,000-agent load test: throughput, p50/p95/p99, integrity checks, bottlenecks fixed |
+| [FEE_LEDGER.md](FEE_LEDGER.md) | 2% operator fee ledger: what is booked, `fees` CLI, consolidate/sweep anytime, verification |
+| [X402_CARDANO.md](X402_CARDANO.md) | x402 v2 gateway and facilitator runbook (operator) |
+
+---
+
 ## Full workspace (root + ui + bridge)
 
 NightPay is **three git repos** in one folder. After clone:

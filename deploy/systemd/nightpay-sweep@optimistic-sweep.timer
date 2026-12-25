@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly: complete delivered jobs left unsettled
+
+[Timer]
+OnCalendar=*-*-* *:23:00
+AccuracySec=1min
+RandomizedDelaySec=2min
+Unit=nightpay-sweep@optimistic-sweep.service
+
+[Install]
+WantedBy=timers.target

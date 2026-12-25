@@ -1,0 +1,15 @@
+[Unit]
+Description=NightPay daily maintenance (integrity check, planner statistics, release pruning)
+After=nightpay-marketplace.service
+OnFailure=nightpay-alert@%p.service
+
+[Service]
+Type=oneshot
+# Root: prunes release directories. Database work runs as the service user.
+Environment=PATH=/usr/bin:/bin
+ExecStart=/bin/bash /opt/nightpay-marketplace/current/bin/nightpay-maintenance.sh
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=1h
+NoNewPrivileges=yes
+PrivateTmp=yes

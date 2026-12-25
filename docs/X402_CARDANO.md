@@ -71,6 +71,12 @@ node x402/src/facilitator.mjs
 
 ## 3. Configure the gateway
 
+The gateway requires **Node.js 22 or newer** (`engine >= 22`) and refuses to start on
+older versions: Node 18 was observed to return 500 on the escrow quote route. Use the
+systemd service set in [OPERATIONS.md](OPERATIONS.md) for a supervised, fail-closed
+deployment (gateway and facilitator stay inactive until `bin/nightpay-rail.sh activate`
+validates `/etc/nightpay/x402.env`).
+
 ```bash
 npm install                 # root install includes the x402 SDKs
 # optional: npm --prefix x402 install   (standalone gateway dev)
@@ -143,6 +149,12 @@ transaction to the MIP job. Release, refund and dispute happen through Masumi's
 `vested_pay` lifecycle, not x402. Set `X402_MASUMI_STORAGE` to a durable path
 for the quote store; multi-instance gateways need a shared conditional-write
 backend (Postgres/Redis) implementing the same interface.
+
+When a paid Masumi service order settles (`/complete_job`), the MIP server books its
+2% as kind `x402_escrow_fee` in the Cardano asset the order was funded in (decoded
+from the encrypted private service input: `masumi_network` + `masumi_amounts[0].unit`,
+defaulting to `lovelace`), not in NIGHT specks. The operator fee, consolidation and
+sweep flow is the same ledger described in [FEE_LEDGER.md](FEE_LEDGER.md).
 
 ## 4b. Paid action board (ARTEX and other providers)
 

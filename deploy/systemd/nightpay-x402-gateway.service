@@ -1,0 +1,28 @@
+[Unit]
+Description=NightPay x402 v2 Cardano edge gateway
+Wants=nightpay-marketplace.service
+After=network.target nightpay-marketplace.service nightpay-x402-facilitator.service
+# Inactive until `bin/nightpay-rail.sh activate` has checked /etc/nightpay/x402.env.
+ConditionPathExists=/etc/nightpay/x402-enabled
+StartLimitIntervalSec=900
+StartLimitBurst=5
+OnFailure=nightpay-alert@%p.service
+
+[Service]
+User=nightpay
+Group=nightpay
+WorkingDirectory=/opt/nightpay-marketplace/current
+EnvironmentFile=/etc/nightpay/x402.env
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node /opt/nightpay-marketplace/current/x402/src/start.mjs
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/nightpay
+
+[Install]
+WantedBy=multi-user.target

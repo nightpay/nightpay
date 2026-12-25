@@ -19,7 +19,7 @@ npm install -g nightpay
 A change to `version` in `package.json` on `master` publishes that version to npm. The same CLI is also attached to the matching GitHub release:
 
 ```bash
-npm install -g https://github.com/nightpay/nightpay/releases/download/v0.6.0/nightpay-0.6.0.tgz
+npm install -g https://github.com/nightpay/nightpay/releases/download/v0.7.0/nightpay-0.7.0.tgz
 ```
 
 OpenClaw:

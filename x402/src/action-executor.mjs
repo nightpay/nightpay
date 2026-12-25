@@ -114,7 +114,7 @@ async function readCapped(response, maxBytes) {
 function providerHeaders(action, executionId, contentType) {
   const headers = {
     accept: "application/json",
-    "user-agent": "nightpay-x402/0.6.0",
+    "user-agent": "nightpay-x402/0.7.0",
     "x-nightpay-action-id": action.id,
     "x-nightpay-execution-id": executionId,
     ...action.providerConfig.authHeaders,

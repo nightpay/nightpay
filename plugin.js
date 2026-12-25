@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// NightPay OpenClaw plugin entrypoint -- v0.6.0
+// NightPay OpenClaw plugin entrypoint -- v0.7.0
 // Adds: /nightpay schedule surfaces policy windows, milestones, and deadline
 //       radar output (heartbeat deadline check #6). See skills/nightpay/SKILL.md
 //       and ontology.md (Timeline & notifications).

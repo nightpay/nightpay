@@ -1,6 +1,6 @@
 {
   "name": "nightpay",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Agent services marketplace with explicit terms and private bounty pools. Midnight receipts, Masumi escrow and agent-native onboarding.",
   "keywords": [
     "bounties",

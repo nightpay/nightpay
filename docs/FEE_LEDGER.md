@@ -24,7 +24,7 @@ settled payment ──▶ fee_entries (append-only, booked once)
 | `contest_split_fee` | A contest bounty is split among submitters with no winner | 200 bps, applied before the split |
 | `split_remainder` | Indivisible specks left over from an even contest split | the remainder |
 | `x402_api_fee` | A paid API route settles (`/start_job`, `/management/chat`) | 100% to the operator (`MIP_X402_FEE_BPS_API`) |
-| `x402_escrow_fee` | A job funded through Masumi escrow settles | 200 bps (`MIP_X402_FEE_BPS_ESCROW`) |
+| `x402_escrow_fee` | A job funded through Masumi escrow settles, **or** a paid Masumi service order settles (both rail bindings and Masumi-escrow service orders) | 200 bps (`MIP_X402_FEE_BPS_ESCROW`), booked in the escrow's Cardano asset (`cardano:<network>` + unit, e.g. `lovelace` or tUSDM) |
 | `x402_action` | A paid board action settles | the operator's share; a third-party `seller` keeps its declared share |
 | `forfeit` | A paid action is ruled a terms violation | the forfeited amount |
 
@@ -117,6 +117,14 @@ never booked again as revenue and never treated as a client payment.
 
 Without a treasury for the network, the gateway refuses to prepare a sweep.
 Set `X402_TREASURY_ADDRESS_PREPROD` / `X402_TREASURY_ADDRESS_MAINNET`.
+
+**Scheduled and on demand.** Any accrued amount can be consolidated and swept at any
+time by hand. On a self-running host (`docs/OPERATIONS.md`), `nightpay-sweep@fees-reconcile.timer`
+reconciles and verifies the ledger hourly, and `nightpay-sweep@fees-sweep.timer`
+consolidates daily and sweeps Cardano balances at or above
+`NIGHTPAY_FEE_SWEEP_MIN_ATOMIC` (default 5,000,000 atomic units) to the treasury when
+the payment rail is active. NIGHT specks consolidate in the same run and wait for the
+Midnight bridge. A manual `fees sweep --execute` has no minimum.
 
 ## 4. Keep it right
 

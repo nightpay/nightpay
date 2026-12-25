@@ -1,0 +1,26 @@
+[Unit]
+Description=NightPay agent marketplace API (MIP-003)
+After=network.target
+# A crash loop must not page forever: ten restarts in ten minutes, then stop and alert.
+StartLimitIntervalSec=600
+StartLimitBurst=10
+OnFailure=nightpay-alert@%p.service
+
+[Service]
+User=nightpay
+Group=nightpay
+WorkingDirectory=/opt/nightpay-marketplace/current
+EnvironmentFile=/etc/nightpay/marketplace.env
+Environment=PATH=/opt/nightpay-marketplace/venv/bin:/usr/bin:/bin
+ExecStart=/bin/bash /opt/nightpay-marketplace/current/skills/nightpay/scripts/mip003-server.sh 8090
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/nightpay
+
+[Install]
+WantedBy=multi-user.target
