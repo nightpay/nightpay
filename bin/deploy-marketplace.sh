@@ -31,7 +31,7 @@ tar -C "$WEB" -cf - . | "${SSH[@]}" "tar -xf - -C '$REMOTE/ui'"
 "${SSH[@]}" "find '$REMOTE' -type f -not -path '$REMOTE/ui/*' \
   \( -name '*.sh' -o -name '*.mjs' -o -name '*.js' -o -name '*.service' -o -name '*.timer' -o -name '*.json' \
      -o -name '*.py' -o -name '*.txt' -o -name '*.md' -o -name '*.compact' \) -exec sed -i 's/\r\$//' {} +"
-"${SSH[@]}" "bash '$REMOTE/bin/install-marketplace.sh' '$RELEASE' '$DOMAIN'"
+"${SSH[@]}" "bash '$REMOTE/bin/install-marketplace.sh' '$REMOTE' '$DOMAIN'"
 "${SSH[@]}" "systemctl --no-pager --no-legend list-timers 'nightpay-*' | awk '{print \"  \" \$1, \$2, \$3, \$NF}'; \
              echo '  services:'; systemctl is-active nightpay-marketplace nightpay-x402-gateway nightpay-x402-facilitator | paste -sd' ' | sed 's/^/    /'; \
              systemctl is-enabled nightpay-x402-gateway nightpay-x402-facilitator 2>&1 | paste -sd' ' | sed 's/^/    rail units (enabled, start only when activated): /'"
